@@ -467,16 +467,22 @@ def _with_segs(segs: list[bytes]) -> bytes:
     return plain[:2] + b"".join(segs) + plain[2:]
 
 
+def _fragment(text: bytes) -> bytes:
+    """欠けた塊の読める部分を包んだ形（_xmp_fragments が返すもの）。"""
+    return misc._XMP_FRAGMENT_HEAD + text + misc._XMP_FRAGMENT_TAIL
+
+
 def test_extended_xmp_guid_limit_and_bad_offsets():
-    """GUID は上限の数まで読む。全体の長さをはみ出す位置の区切り・40バイト以下の短い区切りは中身を読まず埋める。"""
-    guids = [str(i).encode() * 32 for i in range(misc._XMP_EXT_MAX_GUIDS + 1)]
-    data = _with_segs([_ext_seg(g, 4, 0, b"ab" + g[:2]) for g in guids])
+    """GUID は5つ目からも上限の数まで読む。全体の長さをはみ出す位置の区切り・40バイト以下の短い区切りは中身を読まず埋める。"""
+    guids = [f"{i:032d}".encode() for i in range(misc._XMP_EXT_MAX_GUIDS + 1)]
+    data = _with_segs([_ext_seg(g, 4, 0, b"ab" + g[-2:]) for g in guids])
     cleaned, packets = misc._jpeg_extended_xmp(data)
-    assert packets == [b"ab" + g[:2] for g in guids[: misc._XMP_EXT_MAX_GUIDS]]
+    assert misc._XMP_EXT_MAX_GUIDS > 4
+    assert packets == [b"ab" + g[-2:] for g in guids[: misc._XMP_EXT_MAX_GUIDS]]
     assert misc._XMP_EXT_SIG not in cleaned and len(cleaned) == len(data)
-    # 位置が全体の長さをはみ出す区切りは捨て、その分は空白のまま
+    # 位置が全体の長さをはみ出す区切りは捨て、残った部分だけを読む
     data = _with_segs([_ext_seg(b"a" * 32, 6, 0, b"abc"), _ext_seg(b"a" * 32, 6, 4, b"xyz")])
-    assert misc._jpeg_extended_xmp(data)[1] == [b"abc   "]
+    assert misc._jpeg_extended_xmp(data)[1] == [b"abc   ", _fragment(b"abc")]
     # 頭（GUID・長さ・位置）だけで中身の無い区切りは読まないが埋める
     short = misc._XMP_EXT_SIG + b"b" * 32 + bytes(8)
     data = _with_segs([b"\xff\xe1" + (len(short) + 2).to_bytes(2, "big") + short])
@@ -493,21 +499,144 @@ def test_extended_xmp_known_guid_after_limit_is_read():
     assert misc._jpeg_extended_xmp(_with_segs(segs))[1] == [b"abcd"] * misc._XMP_EXT_MAX_GUIDS
 
 
-def test_extended_xmp_stops_at_image_data_and_truncation():
-    """画像のデータ（SOS）・終わり（EOI）より後ろの区切りは読まない。途中で切れたファイル・一部の区切りが欠けた塊でも落ちない。"""
+def test_extended_xmp_after_image_data_and_truncation():
+    """画像のデータ（SOS）・終わり（EOI）より後ろの区切りも、区切りの印を探して読む（埋める）。
+    途中で切れたファイル・一部の区切りが欠けた塊でも落ちず、欠けた塊は続いた部分ごとに読む。"""
     plain = _jpeg_with_xmp(_xmp_packet(), size=(16, 16))
     sos = plain.index(b"\xff\xda")
-    # SOS の頭（印＋長さ＋中身）の直後へ入れる。止めずに SOS を普通の区切りとして飛ばすと、ここで区切りを拾ってしまう
     sos_end = sos + 2 + int.from_bytes(plain[sos + 2 : sos + 4], "big")
     after = plain[:sos_end] + _ext_seg(b"c" * 32, 3, 0, b"abc") + plain[sos_end:]
-    assert misc._jpeg_extended_xmp(after) == (after, [])
-    # EOI の後ろ。止めずに EOI の後ろの2バイトを長さ（2）と読んで進むと、続く区切りを拾ってしまう
-    after_eoi = plain[:2] + b"\xff\xd9\x00\x02" + _ext_seg(b"c" * 32, 3, 0, b"abc")
-    assert misc._jpeg_extended_xmp(after_eoi) == (after_eoi, [])
-    # 区切りの長さがファイルの終わりを越える（途中で切れた）もの
+    cleaned, packets = misc._jpeg_extended_xmp(after)
+    assert packets == [b"abc"] and misc._XMP_EXT_SIG not in cleaned and len(cleaned) == len(after)
+    # EOI の後ろ（決まりに反して後ろに足した続き・MPO の2枚目）。前の区切りと同じ GUID なら1つに組み直す
+    after_eoi = _with_segs([_ext_seg(b"c" * 32, 6, 0, b"abc")]) + _ext_seg(b"c" * 32, 6, 3, b"def")
+    assert misc._jpeg_extended_xmp(after_eoi)[1] == [b"abcdef"]
+    # 印の前が区切りの頭（0xFFE1）でないもの・長さがファイルの終わりを越えるものは読まず、そのまま
+    loose = plain + b"\x00\x00\x00\x00" + misc._XMP_EXT_SIG + b"c" * 32 + bytes(8) + b"abc"
+    assert misc._jpeg_extended_xmp(loose) == (loose, [])
     seg = _ext_seg(b"d" * 32, 3, 0, b"abc")
-    cut = plain[:2] + seg[:-2]
-    assert misc._jpeg_extended_xmp(cut) == (cut, [])
-    # 2つに分けた片方だけ: 欠けた所は空白で、読める側の値だけ残る
+    for cut in (plain[:2] + seg[:-2], plain + seg[:-2]):
+        assert misc._jpeg_extended_xmp(cut) == (cut, [])
+    # 2つに分けた片方だけ: 欠けた所を空白で埋めた全体と、読める側の部分を包んだものを読む
     half = _with_segs([_ext_seg(b"e" * 32, 8, 4, b"wxyz")])
-    assert misc._jpeg_extended_xmp(half)[1] == [b"    wxyz"]
+    assert misc._jpeg_extended_xmp(half)[1] == [b"    wxyz", _fragment(b"wxyz")]
+    # 部分の境目で切れた文字（UTF-8 の途中）は捨てる。続いた区切りは1つの部分にまとめる
+    kana = "あい".encode()
+    split = _with_segs(
+        [_ext_seg(b"f" * 32, 20, 0, kana[:4]), _ext_seg(b"f" * 32, 20, 4, kana[4:]), _ext_seg(b"f" * 32, 20, 10, b"z")]
+    )
+    assert misc._jpeg_extended_xmp(split)[1][1:] == [_fragment(kana), _fragment(b"z")]
+    # 部分の数は上限まで
+    many = _with_segs([_ext_seg(b"g" * 32, 400, i * 2, b"q") for i in range(misc._XMP_EXT_MAX_RUNS + 5)])
+    assert len(misc._jpeg_extended_xmp(many)[1]) == 1 + misc._XMP_EXT_MAX_RUNS
+    # 包んでも _XMP_MAX に収まる長さまでにする（4MB ちょうどの塊の頭の1バイトだけが欠けても読む）
+    body = b"<photoshop:Credit>a</photoshop:Credit>".ljust(misc._XMP_MAX - 1)
+    step = 65000
+    big = _with_segs([_ext_seg(b"h" * 32, misc._XMP_MAX, 1 + o, body[o : o + step]) for o in range(0, len(body), step)])
+    _, packets = misc._jpeg_extended_xmp(big)
+    assert len(packets) == 2 and len(packets[1]) <= misc._XMP_MAX
+    assert ("クレジット", "a") in misc.xmp_fields(misc._xmp_packets(packets[1])[0])
+    # 切る所が日本語の字の途中に来ても、部分の頭の値は読む
+    room = misc._XMP_MAX - len(misc._XMP_FRAGMENT_HEAD) - len(misc._XMP_FRAGMENT_TAIL)
+    for shift in range(3):
+        head = "<photoshop:Credit>山田</photoshop:Credit>".encode()
+        body = (head + b" " * (room - len(head) - shift) + "あ".encode() * 4).ljust(misc._XMP_MAX - 10)
+        segs = [_ext_seg(b"j" * 32, misc._XMP_MAX, 10 + o, body[o : o + step]) for o in range(0, len(body), step)]
+        packets = misc._jpeg_extended_xmp(_with_segs(segs))[1]
+        assert ("クレジット", "山田") in misc.xmp_fields(misc._xmp_packets(packets[1])[0]), shift
+
+
+def _long_xmp() -> bytes:
+    """長い編集の記録の間に個人情報を3か所に散らした、Adobe の道具の形の Extended XMP。"""
+    hist = "".join(
+        f'<rdf:li stEvt:action="saved" stEvt:instanceID="xmp.iid:{i:032x}" stEvt:when="2020-01-01T00:00:00"/>'
+        for i in range(300)
+    )
+    return (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"'
+        ' xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"'
+        ' xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#">'
+        "<dc:creator><rdf:Seq><rdf:li>先頭 花子</rdf:li></rdf:Seq></dc:creator>"
+        f"<xmpMM:History><rdf:Seq>{hist}</rdf:Seq></xmpMM:History>"
+        "<photoshop:Credit>真ん中 太郎</photoshop:Credit>"
+        f"<xmpMM:History><rdf:Seq>{hist}</rdf:Seq></xmpMM:History>"
+        '<rdf:Description photoshop:Headline="末尾 次郎"/>'
+        "</rdf:Description></rdf:RDF></x:xmpmeta>"
+    ).encode()
+
+
+def _read_extended(data: bytes) -> list[tuple[str, str]]:
+    """scan_xmp と同じ順で、Extended XMP の組み直しから読める項目を返す。"""
+    fields = []
+    for packet in misc._jpeg_extended_xmp(data)[1]:
+        for p in misc._xmp_packets(packet):
+            fields += [f for f in misc.xmp_fields(p) if f not in fields]
+    return fields
+
+
+def test_extended_xmp_fragment_survives_any_cut():
+    """頭の区切りが欠けた塊は、切れた位置がどこでも（開きの無い閉じ札・札の名前の途中・属性の途中から始まっても）、
+    後ろの項目を読む。宣言のある頭が欠けても、決まった接頭辞の項目は読む。"""
+    x = _long_xmp()
+    credit = x.index(b"<photoshop:Credit>")
+    guid = b"C" * 32
+    for cut in range(credit - 200, credit + 1, 7):
+        data = _with_segs([_ext_seg(guid, len(x), cut, x[cut:])])
+        fields = _read_extended(data)
+        assert ("クレジット", "真ん中 太郎") in fields and ("見出し", "末尾 次郎") in fields, (cut, fields)
+    # 閉じ札がいくつ並んでも（頭の札が全部欠けても）包みが閉じない
+    for text in (
+        b"x</rdf:li></rdf:Seq></dc:subject><photoshop:Credit>\xe5\xb1\xb1\xe7\x94\xb0</photoshop:Credit>",
+        b"oshop:Credit>a</photoshop:Credit></rdf:Seq></xmpMM:History></rdf:Description></rdf:RDF>"
+        b'<rdf:RDF><rdf:Description photoshop:Credit="\xe5\xb1\xb1\xe7\x94\xb0"/>',
+    ):
+        fields = [f for p in misc._xmp_packets(_fragment(text)) for f in misc.xmp_fields(p)]
+        assert ("クレジット", "山田") in fields, (text, fields)
+
+
+def test_extended_xmp_missing_middle_keeps_the_rest():
+    """真ん中の区切りが欠けても、残った区切りの項目は全部読む（欠けた区切りの中の項目だけを落とす）。"""
+    x = _long_xmp()
+    step = 8000
+    chunks = [(o, x[o : o + step]) for o in range(0, len(x), step)]
+    guid = b"M" * 32
+    want = {("作成者", "先頭 花子"), ("クレジット", "真ん中 太郎"), ("見出し", "末尾 次郎")}
+    for missing in range(len(chunks)):
+        data = _with_segs([_ext_seg(guid, len(x), o, c) for i, (o, c) in enumerate(chunks) if i != missing])
+        lost = {f for f in want if f[1].encode() in chunks[missing][1]}
+        assert set(_read_extended(data)) >= want - lost, (missing, _read_extended(data))
+    # UTF-16 で書いた続き（決まりは UTF-8 だけ）は部分ごとには読めないので、欠けた所を空白で埋めた全体から読む
+    x16 = x.decode("utf-8").encode("utf-16-le")
+    chunks = [(o, x16[o : o + step]) for o in range(0, len(x16), step)]
+    data = _with_segs([_ext_seg(guid, len(x16), o, c) for i, (o, c) in enumerate(chunks) if i != len(chunks) // 2])
+    assert {("作成者", "先頭 花子"), ("見出し", "末尾 次郎")} <= set(_read_extended(data))
+
+
+def test_extended_xmp_budget_and_oversized_guid():
+    """全体の長さが上限を超える GUID は数に入れず、後ろの GUID を読む。長さの合計が予算を超える GUID は読まない。"""
+    over = _ext_seg(b"o" * 32, misc._XMP_MAX + 1, 0, b"x")
+    ok = _ext_seg(b"k" * 32, 2, 0, b"ok")
+    assert misc._jpeg_extended_xmp(_with_segs([over] * 20 + [ok]))[1] == [b"ok"]
+    full = [
+        _ext_seg(bytes([65 + i]) * 32, misc._XMP_MAX, 0, b"x") for i in range(misc._XMP_EXT_BUDGET // misc._XMP_MAX)
+    ]
+    packets = misc._jpeg_extended_xmp(_with_segs(full + [ok]))[1]
+    assert len(packets) == 2 * len(full) and b"ok" not in packets  # 欠けた GUID は全体と部分の2つずつ
+
+
+def test_extended_xmp_missing_head_after_eoi_is_read(tmp_path):
+    """画像のデータの後ろに置いた Extended XMP の、頭（名前空間の宣言）が欠けた塊からも、残った項目を検査する。"""
+    extended = _xmp_packet()
+    extended = extended[extended.index(b"<x:xmpmeta") : extended.index(b"</x:xmpmeta>") + len(b"</x:xmpmeta>")]
+    cut = extended.index(b"<Iptc4xmpCore:CreatorContactInfo") if b"<Iptc4xmpCore:CreatorContactInfo" in extended else 0
+    assert cut > 0, extended[:200]
+    plain = _jpeg_with_xmp(b'<x:xmpmeta xmlns:x="adobe:ns:meta/"/>', size=(16, 16))
+    guid = b"9" * 32
+    data = plain + _ext_seg(guid, len(extended), cut, extended[cut:])  # 頭から cut までの区切りが欠けている
+    p = tmp_path / "ext_after_eoi.jpg"
+    p.write_bytes(data)
+    item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path), ocr=False)).items[0]
+    found = dict(item.finding_counts)
+    assert found.get("phone") and found.get("email"), (found, item.notes)
+    assert "XMP 作成者の連絡先" in {f.location for f in item.findings}

@@ -1,8 +1,10 @@
-"""Unicode の PST/OST（版 23・36）の構造（NDB・LTP）を読む部品。
+"""PST/OST（Unicode の版 23・36、旧い ANSI の版 14・15）の構造（NDB・LTP）を読む部品。
 
 公開仕様 MS-PST に沿って、ヘッダー → ノードとブロックの B 木（NBT・BBT）→ ブロック（XBLOCK・SLBLOCK を含む）
 → ヒープ（HN）→ B 木のヒープ（BTH）→ プロパティの塊（PC）・表（TC）と辿る。
 版 36（Outlook 2013 以降の OST）は 4K のページで、ブロックが zlib で圧縮されていることがある。
+ANSI の版（Outlook 2002 以前）は NDB の番号（bid）と位置（ib）が 32 ビットで、項の大きさと位置だけが違う
+（MS-PST 2.2.1.2。LTP 層は同じ）。
 壊れた値でも果てしなく辿らないよう、深さ・件数・位置を確かめ、おかしければ PstFormatError を投げる。
 """
 
@@ -38,18 +40,27 @@ class PstFile:
     """PST の NDB 層（ノードとブロック）を読む。"""
 
     def __init__(self, f: BinaryIO, version: int, crypt: int):
-        if version not in (23, 36):
+        if version not in (14, 15, 23, 36):
             raise PstFormatError(f"未対応の版 {version}")
         self.f = f
         self.crypt = crypt
         self.page = 4096 if version == 36 else 512
         self.big = version == 36
+        self.ansi = version < 23
+        # bid・ib の書式（ANSI は 32 ビット）
+        self._id = "I" if self.ansi else "Q"
+        self._id_size = 4 if self.ansi else 8
         f.seek(0, 2)
         self.size = f.tell()
         f.seek(0)
         head = f.read(0x100)
-        nbt_ib = struct.unpack_from("<Q", head, 0xE0)[0]
-        bbt_ib = struct.unpack_from("<Q", head, 0xF0)[0]
+        if len(head) < 0x100:
+            raise PstFormatError("ヘッダーが短い")
+        # ROOT の BREFNBT・BREFBBT（bid, ib の順）の ib
+        if self.ansi:
+            nbt_ib, bbt_ib = struct.unpack_from("<I", head, 0xBC)[0], struct.unpack_from("<I", head, 0xC4)[0]
+        else:
+            nbt_ib, bbt_ib = struct.unpack_from("<Q", head, 0xE0)[0], struct.unpack_from("<Q", head, 0xF0)[0]
         # nid → (データの bid, サブノードの bid, 親の nid)
         self.nbt: dict[int, tuple[int, int, int]] = {}
         # bid → (位置, 大きさ, 戻した後の大きさ)
@@ -72,8 +83,9 @@ class PstFile:
             raise PstFormatError("B 木が深すぎるか、輪になっている")
         seen.add(ib)
         p = self._read_at(ib, self.page)
-        # 項の数などの位置と、後ろの見出し（ページの型）の位置。4K のページは間に詰め物が 8 バイトある
-        meta, trailer = (4056, 4072) if self.big else (488, 496)
+        # 項の数などの位置と、後ろの見出し（ページの型）の位置。4K のページは間に詰め物が 8 バイトある。
+        # ANSI は後ろの見出しが 12 バイトで、項の数の後ろに詰め物が無い
+        meta, trailer = (4056, 4072) if self.big else (496, 500) if self.ansi else (488, 496)
         if p[trailer] != ptype or p[trailer + 1] != ptype:
             raise PstFormatError(f"B 木のページの印が違う（位置 {ib:#x}）")
         if self.big:
@@ -85,20 +97,21 @@ class PstFile:
         for i in range(c_ent):
             off = i * cb_ent
             if level > 0:
-                child_ib = struct.unpack_from("<Q", p, off + 16)[0]
+                # BTENTRY は鍵・bid・ib の順
+                child_ib = struct.unpack_from(f"<{self._id}", p, off + 2 * self._id_size)[0]
                 self._walk(child_ib, ptype, leaf, depth + 1, seen)
             else:
                 leaf(p, off)
 
     def _nbt_leaf(self, p: bytes, off: int) -> None:
-        nid, bid_data, bid_sub, parent = struct.unpack_from("<QQQI", p, off)
+        nid, bid_data, bid_sub, parent = struct.unpack_from(f"<{self._id * 3}I", p, off)
         self.nbt[nid & 0xFFFFFFFF] = (bid_data, bid_sub, parent)
 
     def _bbt_leaf(self, p: bytes, off: int) -> None:
         if self.big:
             bid, ib, cb, cb_inflated = struct.unpack_from("<QQHH", p, off)
         else:
-            bid, ib, cb = struct.unpack_from("<QQH", p, off)
+            bid, ib, cb = struct.unpack_from(f"<{self._id * 2}H", p, off)
             cb_inflated = cb
         self.bbt[bid & ~1] = (ib, cb, cb_inflated)
 
@@ -124,9 +137,9 @@ class PstFile:
 
     def _children(self, bid: int, data: bytes) -> tuple[int, ...]:
         btype, _lvl, c_ent = struct.unpack_from("<BBH", data, 0)
-        if btype != 1 or 8 + c_ent * 8 > len(data):
+        if btype != 1 or 8 + c_ent * self._id_size > len(data):
             raise PstFormatError(f"XBLOCK {bid:#x} の形が違う")
-        children = struct.unpack_from(f"<{c_ent}Q", data, 8)
+        children = struct.unpack_from(f"<{c_ent}{self._id}", data, 8)
         if len(set(children)) != len(children):
             # 実物は同じブロックを2度指さない。重ねて指すものは、膨らませるための壊れた値とみなす
             raise PstFormatError(f"XBLOCK {bid:#x} が同じブロックを重ねて指している")
@@ -178,12 +191,14 @@ class PstFile:
         btype, lvl, c_ent = struct.unpack_from("<BBH", data, 0)
         if btype != 2:
             raise PstFormatError(f"サブノードのブロック {bid_sub:#x} の形が違う")
+        # 項は nid・bid（・サブノードの bid）。Unicode だけ見出しの後ろに 4 バイトの詰め物がある
+        n, start = self._id, 4 if self.ansi else 8
         for i in range(c_ent):
             if lvl == 0:
-                nid, bd, bs = struct.unpack_from("<QQQ", data, 8 + i * 24)
+                nid, bd, bs = struct.unpack_from(f"<{n * 3}", data, start + i * 3 * self._id_size)
                 out[nid & 0xFFFFFFFF] = (bd, bs)
             else:
-                _nid, child = struct.unpack_from("<QQ", data, 8 + i * 16)
+                _nid, child = struct.unpack_from(f"<{n * 2}", data, start + i * 2 * self._id_size)
                 out.update(self.subnodes(child, level + 1, seen))
         return out
 
@@ -347,19 +362,63 @@ def read_tc(pst: PstFile, bid: int, bid_sub: int) -> list[dict[int, Prop]]:
     return rows
 
 
-def prop_texts(prop: Prop, codepage: str) -> list[str]:
-    """文字列の型の値を文字にする（複数値は1つずつ）。文字列の型でなければ空。"""
+# 0x80 以上のバイトを持たない文字コード。そのバイトがあれば、その文字コードで書いた文ではない
+_SEVEN_BIT = {"iso2022_jp", "iso2022_jp_ext", "iso2022_kr", "hz", "utf_7", "ascii"}
+_WIDE = {"utf-16-le", "utf-16-be"}
+
+
+def decode_8bit(raw: bytes, encodings, wide: bool = False) -> str:
+    """8 ビットの文字列を、候補の文字コードのうち読めない字がいちばん少ないもので読む。
+
+    PST の文字コードの番号（メッセージの文字コード・送るときの文字コード）は、8 ビットの文字列を
+    実際に書いた文字コードと限らない（JIS で受けたメールの本文を cp932 で持つなど）。番号を
+    そのまま信じると、氏名・住所が化けたまま「検査済み」になるので、候補を読み比べる。
+    同じ数なら前の候補（番号で示されたもの）を採る。wide が偽なら UTF-16 は候補にしない
+    （PT_STRING8 は 1 バイト単位の文字列なので）。
+    """
+    if isinstance(encodings, str):
+        encodings = (encodings,)
+    high = any(b >= 0x80 for b in raw)
+    # 0x80 以上の無い JIS（ESC $ で漢字に切り替える）は、cp932 で読んでも ASCII として読めない字が 0 になる。
+    # Windows の JIS にだけある字（丸数字・㈱ など）が1字あると JIS の読みに U+FFFD が出て負けるので、
+    # そのときは 7 ビットの候補だけで比べる（番号が無くても JIS を候補に足す）
+    jis = not high and b"\x1b$" in raw
+    if jis:
+        encodings = [e for e in encodings if e in _SEVEN_BIT] + ["iso2022_jp_ext"]
+    best = None
+    for enc in dict.fromkeys(encodings):
+        if (high and enc in _SEVEN_BIT) or (not wide and enc in _WIDE):
+            continue
+        text = raw.decode(enc, errors="replace")
+        bad = text.count("�")
+        if best is None or bad < best[0]:
+            best = (bad, text)
+            if bad == 0:
+                break
+    return best[1] if best is not None else raw.decode("cp932", errors="replace")
+
+
+def prop_texts(prop: Prop, codepage) -> list[str]:
+    """文字列の型の値を文字にする（複数値は1つずつ）。文字列の型でなければ空。
+
+    codepage は 8 ビットの文字列の文字コード（候補の並びでもよい。`decode_8bit`）。
+    """
     t = prop.ptype
     if t not in (PT_UNICODE, PT_STRING8, PT_MV_UNICODE, PT_MV_STRING8):
         return []
     raw = prop.raw()
-    enc = "utf-16-le" if t in (PT_UNICODE, PT_MV_UNICODE) else codepage
+
+    def dec(b: bytes) -> str:
+        if t in (PT_UNICODE, PT_MV_UNICODE):
+            return b.decode("utf-16-le", errors="replace")
+        return decode_8bit(b, codepage)
+
     if t in (PT_UNICODE, PT_STRING8):
-        return [raw.decode(enc, errors="replace").rstrip("\x00")]
+        return [dec(raw).rstrip("\x00")]
     if len(raw) < 4:
         return []
     n = struct.unpack_from("<I", raw)[0]
     if 4 + n * 4 > len(raw):
         raise PstFormatError("複数値の文字列の数がおかしい")
     offs = list(struct.unpack_from(f"<{n}I", raw, 4)) + [len(raw)]
-    return [raw[offs[i] : offs[i + 1]].decode(enc, errors="replace").rstrip("\x00") for i in range(n)]
+    return [dec(raw[offs[i] : offs[i + 1]]).rstrip("\x00") for i in range(n)]

@@ -1,8 +1,8 @@
 """Outlook のデータファイル（PST/OST）の処理。
 
-Unicode の PST/OST（版 23・36）は構造（MS-PST の NDB・LTP）を読み、メール・連絡先・予定ごとに
+PST/OST（Unicode の版 23・36、旧い ANSI の版 14・15）は構造（MS-PST の NDB・LTP）を読み、メール・連絡先・予定ごとに
 件名・本文（テキスト・HTML・RTF）・宛先表・添付ファイルの中身（埋め込みメッセージを含む）を検査する（pst_ndb）。
-構造を読めない PST（旧い ANSI の版・壊れたもの）は、既定の「圧縮可能暗号化」（公開仕様 MS-PST 5.1 の
+構造を読めない PST（それ以外の版・壊れたもの）は、既定の「圧縮可能暗号化」（公開仕様 MS-PST 5.1 の
 1バイト置換）を戻して文字列を走査する（簡易検査）。「強い暗号化」の PST は読めないため、その旨を理由に残す。
 置換表は libpff（LGPL）の libpff_encryption_compressible と同じもの。
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import struct
 import zlib
+from typing import NamedTuple
 
 from ..engine import IN_MEMORY_LIMIT, Blob, Collector, ItemResult, PartialScan, ScanContext, Uncheckable
 from ..textdecode import iter_strings_chunked
@@ -55,7 +56,7 @@ def handle_pst(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
             "Outlook で開いてメールを書き出したもの（msg・eml）を検査するか、持ち主に中身を確かめてもらってください"
         )
     broken = ""
-    if version in (23, 36):
+    if version in (14, 15, 23, 36):
         try:
             failed = _scan_structured(ctx, blob, col, depth, version, crypt)
         except _PARSE_ERRORS as e:
@@ -127,21 +128,79 @@ _NID_MESSAGE_STORE = 0x21
 _NID_RECIPIENTS = 0x692
 
 
-def _codepage(props) -> str:
-    """8ビット文字列の文字コード（メッセージの PR_MESSAGE_CODEPAGE・PR_INTERNET_CPID。無ければ cp932）。"""
+# Windows のコードページ番号のうち、「cp<番号>」では Python に引けないものの名前。
+# 引けない番号を黙って cp932 で読むと、ANSI の PST（文字列が全部 8 ビット）では EUC-JP・JIS の本文の
+# 氏名・住所が化けて検査から漏れる。
+_CODEPAGE_NAMES = {
+    37: "cp037",
+    1200: "utf-16-le",
+    1201: "utf-16-be",
+    10000: "mac_roman",
+    10001: "shift_jis",
+    20127: "ascii",
+    20866: "koi8_r",
+    20932: "euc_jp",
+    21866: "koi8_u",
+    28591: "iso8859_1",
+    28592: "iso8859_2",
+    28593: "iso8859_3",
+    28594: "iso8859_4",
+    28595: "iso8859_5",
+    28596: "iso8859_6",
+    28597: "iso8859_7",
+    28598: "iso8859_8",
+    28599: "iso8859_9",
+    38598: "iso8859_8",
+    20936: "gb2312",
+    28603: "iso8859_13",
+    28605: "iso8859_15",
+    50220: "iso2022_jp",
+    50221: "iso2022_jp_ext",
+    50222: "iso2022_jp_ext",
+    50225: "iso2022_kr",
+    51932: "euc_jp",
+    51936: "gb2312",
+    51949: "euc_kr",
+    52936: "hz",
+    54936: "gb18030",
+    65000: "utf_7",
+    65001: "utf-8",
+}
+
+
+class _Charsets(NamedTuple):
+    """8 ビットの値を読むときの文字コードの候補（前ほど優先。`pst_ndb.decode_8bit` で読み比べる）。"""
+
+    text: tuple[str, ...]  # 文字列の欄（PT_STRING8）
+    html: tuple[str, ...]  # HTML の本文（バイナリ）
+
+
+def _codepage(props) -> _Charsets:
+    """8ビット文字列の文字コードの候補（メッセージの PR_MESSAGE_CODEPAGE・PR_INTERNET_CPID・cp932）。
+
+    文字列の欄はメッセージの文字コード、HTML の本文は送るときの文字コード（PR_INTERNET_CPID）を先に試す。
+    番号は実際に書いた文字コードと限らない（JIS で受けたメールの本文を cp932 で持つなど）ので、
+    候補を読み比べて読めない字が少ないものを採る。
+    """
     import codecs
 
+    names = {}
     for pid in (0x3FFD, 0x3FDE):
         p = props.get(pid)
         if p is not None and p.inline is not None:
             cp = int.from_bytes(p.inline, "little")
-            name = "utf-8" if cp == 65001 else f"cp{cp}"
+            name = _CODEPAGE_NAMES.get(cp, f"cp{cp}")
             try:
                 codecs.lookup(name)
-                return name
+                names[pid] = name
             except LookupError:
                 continue
-    return "cp932"
+
+    def order(*pids: int) -> tuple[str, ...]:
+        out = [names[pid] for pid in pids if pid in names] + ["cp932"]
+        return tuple(dict.fromkeys(out))
+
+    return _Charsets(order(0x3FFD, 0x3FDE), order(0x3FDE, 0x3FFD))
 
 
 def _when(props) -> str:
@@ -166,7 +225,7 @@ def _when(props) -> str:
     return ""
 
 
-def _scan_props(props, where: str, col: Collector, cp: str, seen: set[str]) -> int:
+def _scan_props(props, where: str, col: Collector, cp: _Charsets, seen: set[str]) -> int:
     """PC・表の行の文字列の値を検査し（同じ値は1回だけ）、読めなかった欄の数を返す。
 
     1つの欄が読めなくても、残りの欄・宛先表・添付は続けて検査する。
@@ -180,13 +239,16 @@ def _scan_props(props, where: str, col: Collector, cp: str, seen: set[str]) -> i
     return failed
 
 
-def _scan_prop(pid: int, p, where: str, col: Collector, cp: str, seen: set[str]) -> None:
+def _scan_prop(pid: int, p, where: str, col: Collector, cp: _Charsets, seen: set[str]) -> None:
     from .misc import markup_to_text, rtf_to_text
-    from .pst_ndb import PT_BINARY, PT_STRING8, PT_UNICODE, prop_texts
+    from .pst_ndb import PT_BINARY, PT_STRING8, PT_UNICODE, decode_8bit, prop_texts
 
     if pid == 0x1013 and p.ptype in (PT_BINARY, PT_STRING8, PT_UNICODE):  # HTML の本文
         raw = p.raw()
-        html = raw.decode("utf-16-le", "replace") if p.ptype == PT_UNICODE else raw.decode(cp, "replace")
+        if p.ptype == PT_UNICODE:
+            html = raw.decode("utf-16-le", "replace")
+        else:  # バイナリの HTML は送るときの文字コード（UTF-16 もありうる）で書かれている
+            html = decode_8bit(raw, cp.html, wide=p.ptype == PT_BINARY)
         col.add_lines(markup_to_text(html), location_prefix=f"{where}HTML本文 ", method="本文", skip_seen=True)
         return
     if pid == 0x1009 and p.ptype == PT_BINARY:  # 圧縮した RTF の本文（MS-OXRTFCP）
@@ -198,7 +260,7 @@ def _scan_prop(pid: int, p, where: str, col: Collector, cp: str, seen: set[str])
             raise ValueError("RTF の本文を戻せない") from None
         col.add_lines(rtf_to_text(rtf), location_prefix=f"{where}RTF本文 ", method="本文", skip_seen=True)
         return
-    for text in prop_texts(p, cp):
+    for text in prop_texts(p, cp.text):
         if not text.strip() or text in seen:
             continue
         seen.add(text)
@@ -239,7 +301,7 @@ def _scan_message(ctx, pst, bid, bid_sub, display: str, col: Collector, depth: i
             continue
         try:
             att = read_pc(pst, sbd, sbs)
-            names = [t for pid in (0x3707, 0x3704, 0x3001) if pid in att for t in prop_texts(att[pid], cp) if t]
+            names = [t for pid in (0x3707, 0x3704, 0x3001) if pid in att for t in prop_texts(att[pid], cp.text) if t]
             name = names[0] if names else f"添付{snid:#x}"
             failed += _scan_props({pid: p for pid, p in att.items() if pid != 0x3701}, f"{where}添付の", col, cp, seen)
             data = att.get(0x3701)
@@ -303,7 +365,7 @@ def _scan_structured(ctx: ScanContext, blob: Blob, col: Collector, depth: int, v
             if nid & 0x1F in (_NID_NORMAL_FOLDER, _NID_SEARCH_FOLDER):
                 try:
                     props = read_pc(pst, bd, bs)
-                    names = prop_texts(props[0x3001], _codepage(props)) if 0x3001 in props else []
+                    names = prop_texts(props[0x3001], _codepage(props).text) if 0x3001 in props else []
                     folders[nid] = names[0] if names else ""
                     failed += _scan_props(props, f"フォルダ『{folders[nid]}』の", col, _codepage(props), set())
                 except _PARSE_ERRORS:

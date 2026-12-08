@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pst_writer import (  # noqa: E402
     PT_BINARY,
+    PT_LONG,
     PT_MV_UNICODE,
     PT_STRING8,
     PT_SYSTIME,
@@ -55,7 +56,7 @@ def _mail(body: str = "", subject: str = "打ち合わせ", **extra) -> Message:
     return Message(props=props)
 
 
-@pytest.mark.parametrize("version", [23, 36])
+@pytest.mark.parametrize("version", [14, 15, 23, 36])
 @pytest.mark.parametrize("crypt", [0, 1])
 def test_body_and_recipients_are_read_as_structure(tmp_path, version, crypt):
     m = _mail("折り返しは 090-1234-5678 まで")
@@ -158,6 +159,61 @@ def test_ansi_strings_and_multi_value_strings(tmp_path):
     assert locs.get("phone") == "連絡先/1件目の追加の欄（0x8010）", locs
 
 
+@pytest.mark.parametrize("cp, enc", [(51932, "euc_jp"), (20932, "euc_jp"), (50220, "iso2022_jp")])
+def test_ansi_body_in_codepage_without_cp_alias_is_decoded(tmp_path, cp, enc):
+    # 「cp<番号>」で Python に引けない番号（EUC-JP・JIS）でも、その文字コードで読む。
+    # 陰性対照: 番号が無ければ cp932 で読むので、同じ EUC-JP の本文の住所は化けて見つからない
+    body = "氏名 山田太郎\n住所 東京都千代田区千代田1-1\n".encode(enc)
+    found = {}
+    for with_cp in (True, False):
+        extra = {"x1000": (PT_STRING8, body)}
+        if with_cp:
+            extra["x3FFD"] = (PT_LONG, cp)
+        data = build_pst([Folder("受信トレイ", [_mail(**extra)])], 14, 0)
+        item = _top(_scan(tmp_path, data, f"mail{int(with_cp)}.pst"))
+        assert item.status == Status.SCANNED, item.reason
+        found[with_cp] = _types(item)
+    assert "address" in found[True], found
+    # JIS は番号が無くても ESC の並びで JIS として読む（test_jis_body_with_windows_only_char_is_read_as_jis）
+    assert ("address" in found[False]) == (enc == "iso2022_jp"), found
+
+
+@pytest.mark.parametrize("cpid", [50220, 50221, 51932, 20127, 1200])
+@pytest.mark.parametrize("version", [14, 23])
+def test_body_in_cp932_with_other_internet_codepage_is_read(tmp_path, cpid, version):
+    # 送るときの文字コード（PR_INTERNET_CPID）は、8 ビットの本文を実際に書いた文字コードと限らない
+    # （JIS で受けたメールの本文を cp932 で持つ）。番号を信じて読むと氏名・住所が化けて漏れる
+    body = "氏名 山田太郎\n住所 東京都千代田区千代田1-1\n".encode("cp932")
+    m = _mail(x1000=(PT_STRING8, body), x3FDE=(PT_LONG, cpid))
+    item = _top(_scan(tmp_path, build_pst([Folder("受信トレイ", [m])], version, 0)))
+    assert item.status == Status.SCANNED, item.reason
+    assert "address" in _types(item), item.findings
+
+
+def test_binary_html_body_is_read_with_internet_codepage_first(tmp_path):
+    # HTML の本文（バイナリ）は送るときの文字コードで書かれている。メッセージの文字コード（932）より先に試す
+    html = "<html><body><p>住所 東京都千代田区千代田1-1</p></body></html>".encode("iso2022_jp")
+    m = _mail(x1013=(PT_BINARY, html), x3FFD=(PT_LONG, 932), x3FDE=(PT_LONG, 50220))
+    item = _top(_scan(tmp_path, build_pst([Folder("受信トレイ", [m])], 14, 0)))
+    assert item.status == Status.SCANNED, item.reason
+    assert "address" in _types(item), item.findings
+
+
+@pytest.mark.parametrize("pid", [0x1000, 0x1013])
+@pytest.mark.parametrize("cp", [50220, None])
+def test_jis_body_with_windows_only_char_is_read_as_jis(tmp_path, pid, cp):
+    # Windows の JIS にだけある字（丸数字。Python の iso2022_jp では読めない）が1字あっても、
+    # 0x80 以上の無い本文を cp932（ASCII として読める）で読まない。番号が無くても JIS として読む
+    body = "氏名 山田太郎\n住所 東京都千代田区千代田1-1\n".encode("iso2022_jp")
+    body += b"\x1b$B-!\x1b(B\n"  # ① （NEC 特殊文字・13 区 1 点）
+    extra = {f"x{pid:04X}": (PT_BINARY if pid == 0x1013 else PT_STRING8, body)}
+    if cp:
+        extra["x3FFD"] = extra["x3FDE"] = (PT_LONG, cp)
+    item = _top(_scan(tmp_path, build_pst([Folder("受信トレイ", [_mail(**extra)])], 14, 0)))
+    assert item.status == Status.SCANNED, item.reason
+    assert "address" in _types(item), item.findings
+
+
 def test_subject_is_not_put_in_location_but_date_is(tmp_path):
     # 件名は個人情報を含みうるので場所の文字に使わず、受信日時で探せるようにする
     ft = (13_000_000_000 * 10_000_000) + 116_444_736_000_000_000  # 2381 年ごろ（値は何でもよい）
@@ -240,10 +296,76 @@ def test_too_deep_embedded_messages_are_reported(tmp_path):
     assert "1 件の項目" in item.reason
 
 
-def test_xblock_pointing_same_block_twice_is_rejected():
-    data = struct.pack("<BBHI", 1, 1, 2, 16) + struct.pack("<QQ", 8, 8)
+def _bare_reader(ansi: bool):
+    """ファイルを開かずに、bid の大きさだけを決めた読み手を作る（部品の試験用）。"""
+    pst = pst_ndb.PstFile.__new__(pst_ndb.PstFile)
+    pst.ansi = ansi
+    pst._id, pst._id_size = ("I", 4) if ansi else ("Q", 8)
+    return pst
+
+
+@pytest.mark.parametrize("ansi", [False, True])
+def test_xblock_pointing_same_block_twice_is_rejected(ansi):
+    fmt = "<II" if ansi else "<QQ"
+    data = struct.pack("<BBHI", 1, 1, 2, 16) + struct.pack(fmt, 8, 8)
     with pytest.raises(pst_ndb.PstFormatError):
-        pst_ndb.PstFile._children(None, 6, data)
+        _bare_reader(ansi)._children(6, data)
+
+
+def test_ansi_pst_with_many_messages_attachments_and_embedded_mail(tmp_path):
+    # ANSI（版 14）は bid・ib が 32 ビット。B 木が2段になる件数（葉のページに 31 件まで）と、
+    # XBLOCK に分かれる添付・埋め込みメール・サブノードを通しで辿れること
+    pad = "あ" * 2724 + "\n"
+    big = pad + "連絡先 090-3333-4444\n" + "い" * 4000
+    inner_mail = _mail("転送元: taro.yamada@example.com")
+    first = _mail("添付をご確認ください")
+    first.recipients = [{0x3001: "鈴木 花子", 0x3003: "hanako.suzuki@example.com"}]
+    first.attachments = [
+        Attachment("memo.txt", big.encode("utf-8")),
+        Attachment("元のメール", message=inner_mail),
+    ]
+    others = [_mail(f"{i} 通目") for i in range(40)]
+    last = _mail("折り返しは 080-7777-8888 まで")
+    data = build_pst([Folder("受信トレイ", [first, *others, last])], 14, 1)
+    assert data[10:12] == b"\x0e\x00" and data[0x1CD] == 1
+    items = _scan(tmp_path, data)
+    top = _top(items)
+    assert top.kind == "Outlook データファイル（ANSI PST/OST）"
+    assert top.status == Status.SCANNED, top.reason
+    assert top.method == "構造を読んで件名・本文・宛先・添付を検査"
+    locs = {(f.pii_type, f.location.split(" ")[0]) for f in top.findings}
+    assert ("email", "受信トレイ/1件目の宛先表のアドレス") in locs, locs
+    assert ("email", "受信トレイ/1件目に添付したメールの本文") in locs, locs
+    assert ("phone", "受信トレイ/42件目の本文") in locs, locs
+    inner = [it for it in items if it.path.endswith("!受信トレイ/1件目/memo.txt")]
+    assert len(inner) == 1 and inner[0].size == len(big.encode("utf-8")), [it.path for it in items]
+    assert "phone" in _types(inner[0]), inner[0].findings
+
+
+def test_ansi_pst_read_with_unicode_offsets_is_not_structured(tmp_path):
+    # 陰性対照: 同じ ANSI の中身を Unicode の版（23）と名乗らせると、位置が合わず構造として読めない
+    # （上の試験が ANSI の位置で読んだから読めたことの確かめ）
+    data = bytearray(build_pst([Folder("受信トレイ", [_mail("TEL 090-1234-5678")])], 14, 0))
+    data[10:12] = (23).to_bytes(2, "little")
+    data[0x201] = 0
+    item = _top(_scan(tmp_path, bytes(data)))
+    assert item.status == Status.PARTIAL, item.reason
+    assert "構造として読めなかった" in item.reason, item.reason
+
+
+def test_ansi_reader_rejects_broken_page_and_out_of_file_pointer():
+    import io
+
+    data = bytearray(build_pst([Folder("受信トレイ", [_mail("x")])], 14, 0))
+    nbt_ib = struct.unpack_from("<I", data, 0xBC)[0]
+    assert data[nbt_ib + 500] == 0x81  # ANSI の後ろの見出しは 500 バイト目から
+    data[nbt_ib + 500] = 0x00
+    with pytest.raises(pst_ndb.PstFormatError):
+        pst_ndb.PstFile(io.BytesIO(bytes(data)), 14, 0)
+    data = bytearray(build_pst([Folder("受信トレイ", [_mail("x")])], 14, 0))
+    struct.pack_into("<I", data, 0xBC, len(data) + 512)
+    with pytest.raises(pst_ndb.PstFormatError):
+        pst_ndb.PstFile(io.BytesIO(bytes(data)), 14, 0)
 
 
 def test_bth_loop_is_rejected():

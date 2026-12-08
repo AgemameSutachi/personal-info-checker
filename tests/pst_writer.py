@@ -56,6 +56,8 @@ class _Writer:
     def __init__(self, version: int, crypt: int):
         self.version = version
         self.crypt = crypt
+        self.ansi = version < 23
+        self.id = "I" if self.ansi else "Q"  # bid・ib の書式（ANSI は 32 ビット）
         self.blocks: dict[int, bytes] = {}  # bid → 書く中身
         self.inflated: dict[int, int] = {}  # bid → 戻した後の大きさ（圧縮したブロックだけ）
         self.next_bid = 4
@@ -87,7 +89,7 @@ class _Writer:
         parts = [self.external(data[i : i + _MAX_EXTERNAL]) for i in range(0, len(data), _MAX_EXTERNAL)]
         bid = self._bid(True)
         self.blocks[bid] = struct.pack("<BBHI", 1, 1, len(parts), len(data)) + b"".join(
-            struct.pack("<Q", b) for b in parts
+            struct.pack(f"<{self.id}", b) for b in parts
         )
         return bid
 
@@ -95,8 +97,10 @@ class _Writer:
         if not entries:
             return 0
         bid = self._bid(True)
-        body = b"".join(struct.pack("<QQQ", nid, bd, bs) for nid, bd, bs in entries)
-        self.blocks[bid] = struct.pack("<BBHI", 2, 0, len(entries), 0) + body
+        body = b"".join(struct.pack(f"<{self.id * 3}", nid, bd, bs) for nid, bd, bs in entries)
+        # Unicode だけ見出しの後ろに 4 バイトの詰め物がある
+        head = struct.pack("<BBH", 2, 0, len(entries)) + (b"" if self.ansi else b"\x00" * 4)
+        self.blocks[bid] = head + body
         return bid
 
     def sub_nid(self, ntype: int) -> int:
@@ -122,7 +126,7 @@ def _encode(ptype: int, value) -> bytes:
     if ptype in (PT_UNICODE,):
         return value.encode("utf-16-le")
     if ptype == PT_STRING8:
-        return value.encode("cp932")
+        return value if isinstance(value, bytes) else value.encode("cp932")
     if ptype == PT_MV_UNICODE:
         parts = [s.encode("utf-16-le") for s in value]
         head = 4 + 4 * len(parts)
@@ -143,6 +147,8 @@ def _pc(w: _Writer, props: dict[int, tuple[int, object]], subs: list[tuple[int, 
         if ptype == PT_LONG:
             leaf += struct.pack("<HHI", pid, ptype, value)
             continue
+        if w.ansi and ptype == PT_UNICODE:
+            ptype = PT_STRING8  # ANSI の PST は文字列を 8 ビットの文字コードで持つ
         raw = _encode(ptype, value)
         if len(raw) > _MAX_HEAP_ITEM:
             nid = w.sub_nid(0x1F)
@@ -156,9 +162,10 @@ def _pc(w: _Writer, props: dict[int, tuple[int, object]], subs: list[tuple[int, 
     return _heap(0xBC, items, 0)
 
 
-def _tc(rows: list[dict[int, str]]) -> bytes:
-    """宛先表（TC）の HN を作る。欄は行の番号・表示名・アドレスの3つ。"""
-    cols = [(0x67F2, PT_LONG, 0, 4, 0), (0x3001, PT_UNICODE, 4, 4, 1), (0x3003, PT_UNICODE, 8, 4, 2)]
+def _tc(rows: list[dict[int, str]], ansi: bool = False) -> bytes:
+    """宛先表（TC）の HN を作る。欄は行の番号・表示名・アドレスの3つ（ANSI は 8 ビットの文字列）。"""
+    st = PT_STRING8 if ansi else PT_UNICODE
+    cols = [(0x67F2, PT_LONG, 0, 4, 0), (0x3001, st, 4, 4, 1), (0x3003, st, 8, 4, 2)]
     items: list[bytes] = [b"", b""]  # 0: TCINFO 1: 行の並び
     matrix = b""
     for i, row in enumerate(rows):
@@ -166,7 +173,7 @@ def _tc(rows: list[dict[int, str]]) -> bytes:
         ceb = 0x80
         for pid, _t, _ib, _cb, bit in cols[1:]:
             if pid in row:
-                items.append(row[pid].encode("utf-16-le"))
+                items.append(_encode(st, row[pid]))
                 cells += struct.pack("<I", len(items) << 5)
                 ceb |= 0x80 >> bit
             else:
@@ -184,7 +191,7 @@ def _message(w: _Writer, m: Message) -> tuple[int, int]:
     subs: list[tuple[int, int, int]] = []
     pc = _pc(w, m.props, subs)
     if m.recipients:
-        subs.append((0x692, w.data(_tc(m.recipients)), 0))
+        subs.append((0x692, w.data(_tc(m.recipients, w.ansi)), 0))
     for a in m.attachments:
         asubs: list[tuple[int, int, int]] = []
         aprops: dict[int, tuple[int, object]] = {0x3707: (PT_UNICODE, a.name)}
@@ -213,7 +220,7 @@ def _btree(w: _Writer, entries: list[bytes], ptype: int, out: bytearray, keys: l
     """葉の項を B 木のページにして out の後ろへ置き、根のページの位置を返す。"""
     big = w.version == 36
     page = 4096 if big else 512
-    meta, trailer = (4056, 4072) if big else (488, 496)
+    meta, trailer = (4056, 4072) if big else (496, 500) if w.ansi else (488, 496)
     cb_ent = len(entries[0]) if entries else 24
     per_page = meta // cb_ent
     level = 0
@@ -234,9 +241,9 @@ def _btree(w: _Writer, entries: list[bytes], ptype: int, out: bytearray, keys: l
             refs.append((keys[i] if keys else 0, ib))
         if len(refs) == 1:
             return refs[0][1]
-        entries = [struct.pack("<QQQ", k, 0, ib) for k, ib in refs]
+        entries = [struct.pack(f"<{w.id * 3}", k, 0, ib) for k, ib in refs]
         keys = [k for k, _ in refs]
-        cb_ent = 24
+        cb_ent = len(entries[0])
         per_page = meta // cb_ent
         level += 1
 
@@ -261,7 +268,10 @@ def build_pst(folders: list[Folder], version: int = 23, crypt: int = 0) -> bytes
         where[bid] = (ib, len(data))
     page = 4096 if version == 36 else 512
     out += b"\x00" * (-len(out) % page)
-    nbt_entries = [struct.pack("<QQQII", nid, bd, bs, parent, 0) for nid, bd, bs, parent in sorted(w.nodes)]
+    if w.ansi:
+        nbt_entries = [struct.pack("<IIII", nid, bd, bs, parent) for nid, bd, bs, parent in sorted(w.nodes)]
+    else:
+        nbt_entries = [struct.pack("<QQQII", nid, bd, bs, parent, 0) for nid, bd, bs, parent in sorted(w.nodes)]
     nbt_ib = _btree(w, nbt_entries, 0x81, out, [n[0] for n in sorted(w.nodes)])
     bbt_entries = []
     listed = sorted(b for b in where if b not in w.unlisted)
@@ -269,12 +279,19 @@ def build_pst(folders: list[Folder], version: int = 23, crypt: int = 0) -> bytes
         ib, cb = where[bid]
         if version == 36:
             bbt_entries.append(struct.pack("<QQHHHH", bid, ib, cb, w.inflated.get(bid, cb), 2, 0))
+        elif w.ansi:
+            bbt_entries.append(struct.pack("<IIHH", bid, ib, cb, 2))
         else:
             bbt_entries.append(struct.pack("<QQHHI", bid, ib, cb, 2, 0))
     bbt_ib = _btree(w, bbt_entries, 0x80, out, listed)
     out[0:4] = b"!BDN"
     out[10:12] = version.to_bytes(2, "little")
-    struct.pack_into("<QQ", out, 0xD8, 0, nbt_ib)
-    struct.pack_into("<QQ", out, 0xE8, 0, bbt_ib)
-    out[0x201] = crypt
+    if w.ansi:
+        # ROOT（0xA4 から）の BREFNBT・BREFBBT（bid, ib）と、暗号化の印
+        struct.pack_into("<IIII", out, 0xB8, 0, nbt_ib, 0, bbt_ib)
+        out[0x1CD] = crypt
+    else:
+        struct.pack_into("<QQ", out, 0xD8, 0, nbt_ib)
+        struct.pack_into("<QQ", out, 0xE8, 0, bbt_ib)
+        out[0x201] = crypt
     return bytes(out)

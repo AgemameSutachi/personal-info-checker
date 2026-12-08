@@ -6,6 +6,7 @@ eml として丸ごと解くと1通目しか読めず、1通目に添付があ�
 from __future__ import annotations
 
 import email.message
+import email.utils
 import sys
 from pathlib import Path
 
@@ -53,6 +54,16 @@ def _mbox(*mails: bytes, sender: str = "-", newline: bytes = b"\n") -> bytes:
 ATTACH = "氏名,電話\n山田太郎,090-1234-5678\n".encode("utf-8")
 
 
+def _local(date: str) -> str:
+    """Date の見出しを、場所に出す形（この PC の時刻帯の日時）にする。CI は UTC で動くため。"""
+    return email.utils.parsedate_to_datetime(date).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+T1 = _local("Mon, 09 Dec 2026 10:00:00 +0900")
+T2 = _local("Tue, 10 Dec 2026 11:30:00 +0900")
+T3 = _local("Wed, 11 Dec 2026 12:00:00 +0900")
+
+
 def test_second_mail_after_attachment_is_read(tmp_path):
     """1通目が添付つきでも、2通目の本文・3通目の添付まで読み、場所に何通目かと日時を付ける。"""
     data = _mbox(
@@ -65,12 +76,12 @@ def test_second_mail_after_attachment_is_read(tmp_path):
     assert top.status == Status.SCANNED, (top.status, top.reason)
     assert "phone" in _types(top), top.findings
     locs = [f.location for f in top.findings if f.pii_type == "phone"]
-    assert any(loc.startswith("2通目（2026-12-10 11:30）の本文 ") for loc in locs), locs
+    assert any(loc.startswith(f"2通目（{T2}）の本文 ") for loc in locs), locs
     assert "3 通" in top.method, top.method
     inner = {i.path.rsplit("!", 1)[-1]: i for i in items[1:]}
-    assert "1通目（2026-12-09 10:00）/list.csv" in inner, list(inner)
-    assert "3通目（2026-12-11 12:00）/meibo.csv" in inner, list(inner)
-    assert "phone" in _types(inner["3通目（2026-12-11 12:00）/meibo.csv"])
+    assert f"1通目（{T1}）/list.csv" in inner, list(inner)
+    assert f"3通目（{T3}）/meibo.csv" in inner, list(inner)
+    assert "phone" in _types(inner[f"3通目（{T3}）/meibo.csv"])
 
 
 def test_eml_parser_alone_loses_second_mail():
@@ -180,9 +191,9 @@ def test_broken_header_mail_does_not_stop_the_rest(tmp_path, monkeypatch):
     )
     top = _scan(tmp_path, "Inbox", data)[0]
     assert top.status == Status.PARTIAL, (top.status, top.reason)
-    assert "見出しの壊れたメール 1 通（1通目（2026-12-09 10:00））" in top.reason, top.reason
+    assert f"見出しの壊れたメール 1 通（1通目（{T1}））" in top.reason, top.reason
     locs = [f.location for f in top.findings if f.pii_type == "phone"]
-    assert any(loc.startswith("1通目（2026-12-09 10:00）の生の文 ") for loc in locs), locs
+    assert any(loc.startswith(f"1通目（{T1}）の生の文 ") for loc in locs), locs
     assert any(loc.startswith("2通目") for loc in locs), locs
 
 
@@ -196,8 +207,8 @@ def test_leading_blank_lines_and_skipped_second(tmp_path, monkeypatch):
     top = _scan(tmp_path, "Inbox", data)[0]
     assert "2 通" in top.method, top.method
     locs = [f.location for f in top.findings if f.pii_type == "phone"]
-    assert locs and all(loc.startswith("1通目（2026-12-09 10:00）") for loc in locs), locs
-    assert "2通目（2026-12-10 11:30）" in top.reason, top.reason
+    assert locs and all(loc.startswith(f"1通目（{T1}）") for loc in locs), locs
+    assert f"2通目（{T2}）" in top.reason, top.reason
 
 
 def test_broken_header_mail_is_reread_with_attachments(tmp_path):

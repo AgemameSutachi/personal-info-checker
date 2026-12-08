@@ -633,7 +633,7 @@ _EXIF_IFD = 0x8769
 _GPS_IFD = 0x8825
 GPS_NOTE = (
     f"{GPS_NOTE_MARK}。自宅などの場所が分かることがあるので、外へ出すときは"
-    "位置情報を消す（JPEG・PNG・WebP・TIFF なら、ファイルの詳細の「対処する」→「写真の情報を消す」で消せる（個人情報の検出が無くても選べる）。"
+    "位置情報を消す（JPEG・PNG・WebP・TIFF・HEIC・AVIF なら、ファイルの詳細の「対処する」→「写真の情報を消す」で消せる（個人情報の検出が無くても選べる）。"
     "それ以外の形式は、Windows ならファイルを右クリック →「プロパティ」→「詳細」→"
     "「プロパティや個人情報を削除」で消せる。個人情報の検出には数えていない）"
 )
@@ -1196,6 +1196,48 @@ def _open_heif_with_pillow(data: bytes):
     return img
 
 
+def _scan_heif_metadata(blob: Blob, item: ItemResult, col: Collector) -> bool:
+    """HEIF（HEIC・AVIF）の箱の作りをたどって、EXIF・XMP の項目を読んで検査する。たどれなければ False。
+
+    たどれたら、対処（remedy_photo）で写真の情報を消せるよう検出の位置を集める。項目の一覧に無い置き方
+    （EXIF の項目が無い・XMP を別の箱に置く書き手）は、前からの印探し（exif_from_raw・scan_xmp）で補う。
+    """
+    from PIL import Image
+
+    from .. import heif
+
+    try:
+        with blob.open() as f:
+            if not heif.is_heif(f.read(64)):
+                return False
+            layout = heif.read_layout(f, blob.size)
+            payloads = [(m.kind, heif.read_payload(f, m)) for m in layout.items]
+    except (heif.HeifError, OSError):
+        return False
+    exif = None
+    for kind, payload in payloads:
+        tiff = heif.exif_tiff(payload) if kind == "exif" else None
+        if tiff:
+            exif = Image.Exif()
+            try:
+                exif.load(tiff)
+            except Exception:  # 壊れた EXIF は読まない（画像の文字の検査は続ける）
+                exif = None
+            break
+    xmp = b"\n".join(p for kind, p in payloads if kind == "xmp")
+    head = None
+    if exif is None or not xmp:
+        head = blob.head(_EXIF_SCAN_HEAD)
+    col.pos_layout = "photo"
+    col.pos_sheet = PHOTO_SHEET
+    col.cell_pos = (1, 0)
+    scan_exif(exif if exif is not None else exif_from_raw(head), item, col)
+    col.cell_pos = (2, 0)
+    scan_xmp(xmp or head, item, col)
+    col.cell_pos = None
+    return True
+
+
 def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:
     """HEIC・AVIF（iPhone の写真など）を OCR で検査する。
 
@@ -1208,9 +1250,10 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
 
     from .. import ocr
 
-    head = blob.head(_EXIF_SCAN_HEAD)
-    scan_exif(exif_from_raw(head), item, col)  # 写真の情報は、OCR を使わなくても読む
-    scan_xmp(head, item, col)
+    if not _scan_heif_metadata(blob, item, col):  # 写真の情報は、OCR を使わなくても読む
+        head = blob.head(_EXIF_SCAN_HEAD)
+        scan_exif(exif_from_raw(head), item, col)
+        scan_xmp(head, item, col)
     if not ctx.options.ocr:
         raise Uncheckable(
             f"OCR を無効にして実行したため画像（HEIC/AVIF）の中の文字を検査していない（要目視。{OCR_OFF_HINT}）"

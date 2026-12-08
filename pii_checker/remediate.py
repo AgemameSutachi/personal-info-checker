@@ -65,7 +65,7 @@ METHOD_LABELS = {
     "delete_pages": "該当するページを削除",
     "delete_paragraphs": "該当する段落を削除",
     "delete_slides": "該当するスライドを削除（ノートも）",
-    # 写真（JPEG・PNG・WebP・TIFF）
+    # 写真（JPEG・PNG・WebP・TIFF・HEIC・AVIF）
     "strip_photo_meta": "写真の情報（EXIF・XMP など）を消す（画素は変えない）",
 }
 # 形式によって呼び方を変える方法（docx の行・列は表の行・列）
@@ -828,7 +828,7 @@ def collect_task(args: dict) -> dict:
 
 
 def photo_has_gps(item) -> bool:
-    """対処で情報を消せる写真（JPEG・PNG・WebP・TIFF）で、撮影場所（GPS）の補足が付いているか。"""
+    """対処で情報を消せる写真（JPEG・PNG・WebP・TIFF・HEIC・AVIF）で、撮影場所（GPS）の補足が付いているか。"""
     return item.pos_layout == "photo" and any(GPS_NOTE_MARK in n for n in item.notes)
 
 
@@ -1188,7 +1188,7 @@ def unsupported_reason(method: str, path: str, info: dict) -> str:
         return (
             "この形式の中身の書き換えには、まだ対応していません"
             "（対応: csv・tsv・txt・xlsx・xlsm・SQLite・Access・SQL のダンプ・Oracle のダンプ・PDF・docx・pptx・"
-            "写真（JPEG・PNG・WebP・TIFF）の情報）。ファイルの削除はできます"
+            "写真（JPEG・PNG・WebP・TIFF・HEIC・AVIF）の情報）。ファイルの削除はできます"
         )
     if family == "oracle_expdp" and method in ("delete_columns", "delete_table"):
         from .remedy_oracle import EXPDP_UNSUPPORTED_REASON
@@ -1695,7 +1695,10 @@ class RemedyService:
                 "JPEG の後ろに付いた別のデータ（動きのある写真（モーションフォト）の動画・連写・深度・HDR の明るさの情報など）も、"
                 "写真の情報が入るため取り除きます（動きのある写真は静止画になります）"
             )
-            out["notes"].append("消したあとの画像を元の画像と画素で比べ、同じときだけ置き換えます")
+            out["notes"].append(
+                "消したあとの画像を元の画像と画素で比べ、同じときだけ置き換えます"
+                "（HEIC・AVIF は、写真の情報の中身だけを空にし、画像のデータのバイトが元と同じことを確かめます）"
+            )
         elif layout in OFFICE_LAYOUTS:
             changes = office_preview(layout, method, sel, p, out, sample, bool(a.info.get("password_opened")))
             out["sample_rows"] = sample

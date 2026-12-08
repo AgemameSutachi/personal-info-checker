@@ -1,7 +1,7 @@
 """画面の1ファイルの行（/api/jobs/{id}/file）の gps_photo の試験。
 
 撮影場所（GPS）だけの写真に「対処する（撮影場所などの写真の情報を消す）…」を出すかを決める。
-情報を消せるのは JPEG・PNG・WebP・TIFF だけなので、撮影場所の補足が付く AVIF などには立てない。
+情報を消せるのは JPEG・PNG・WebP・TIFF・HEIC・AVIF だけなので、拡張子がそれ以外のもの（中身が AVIF でも）には立てない。
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ def test_gps_photo_only_for_strippable_formats(tmp_path):
         "gps.webp": _gps_image("WEBP"),
         "gps.tif": _gps_image("TIFF"),
         "gps.avif": _gps_image("AVIF"),
+        "gps.bin": _gps_image("AVIF"),  # 中身は AVIF・拡張子は消せる形式のものでない
     }
     for name, data in files.items():
         (src / name).write_bytes(data)
@@ -60,8 +61,9 @@ def test_gps_photo_only_for_strippable_formats(tmp_path):
         "plain.jpg": False,
         "gps.webp": True,
         "gps.tif": True,
-        "gps.avif": False,
+        "gps.avif": True,
+        "gps.bin": False,
     }
-    # AVIF にも撮影場所の補足は付く（拡張子で絞らなければボタンが出てしまう＝陽性対照）
-    notes = store.query("SELECT notes FROM items WHERE job_id=? AND path=?", (job, str(src / "gps.avif")))
+    # 拡張子の違うファイルにも撮影場所の補足は付く（拡張子で絞らなければボタンが出てしまう＝陽性対照）
+    notes = store.query("SELECT notes FROM items WHERE job_id=? AND path=?", (job, str(src / "gps.bin")))
     assert GPS_NOTE_MARK in notes[0][0]

@@ -75,7 +75,7 @@ SOURCE_EXTS = (
 def handle_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:
     size = blob.size
     if size > TEXT_READ_ALL_LIMIT:
-        return _handle_huge_text(ctx, blob, item, col)
+        return _handle_huge_text(ctx, blob, item, col, depth)
     text, enc = decode_text(blob.read_all())
     item.method = f"テキスト（{enc}）"
     from .dbdump import looks_like_sql, scan_copy_rows, scan_sql_text
@@ -115,29 +115,13 @@ RE_B64_LINE = re.compile(r"[A-Za-z0-9+/_\-]{16,}={0,2}")  # 行まるごとが b
 RE_B64_INLINE = re.compile(
     r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{80,}={0,2}(?![A-Za-z0-9+/_\-])"
 )  # 行の中の長い base64
+RE_B64_LAST_LINE = re.compile(r"[A-Za-z0-9+/_\-]{1,15}={0,2}")  # MIME の最後の短い行
+RE_UPPER = re.compile(r"[A-Z]")
+RE_LOWER = re.compile(r"[a-z]")
 B64_LIMIT = 500
-
-
-def _b64_candidates(text: str):
-    """base64 らしい塊を返す。連続する「base64 だけの行」は1つにつなぎ、行の中の長い並び（data=… や JSON の値）も拾う。"""
-    block: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        if RE_B64_LINE.fullmatch(s):
-            block.append(s)
-            continue
-        if block and re.fullmatch(r"[A-Za-z0-9+/_\-]{1,15}={0,2}", s):
-            block.append(s)  # MIME の最後の短い行
-            yield "".join(block)
-            block = []
-            continue
-        if block:
-            yield "".join(block)
-            block = []
-        for m in RE_B64_INLINE.finditer(line):
-            yield m.group(0)
-    if block:
-        yield "".join(block)
+# 1つの塊として開く base64 の上限（文字数）。丸ごと読むテキスト（TEXT_READ_ALL_LIMIT 以下）では超えない。
+# 少しずつ読む巨大なテキストで、これを超える塊は開かずに簡易検査の理由に書く（つないだ行でメモリを使い切らないため）
+B64_BLOCK_MAX_CHARS = 64 * 1024 * 1024
 
 
 def _b64_decode(s: str) -> bytes | None:
@@ -156,13 +140,74 @@ def _b64_decode(s: str) -> bytes | None:
         return None
 
 
-def scan_embedded_base64(ctx: ScanContext, blob: Blob, item: ItemResult, text: str, depth: int) -> None:
-    """テキスト・JSON・XML・メールの中に base64 で埋め込まれた中身（添付ファイル・画像・文書）を取り出して検査する。"""
-    n = 0
-    for cand in _b64_candidates(text):
+class _B64Opener:
+    """テキスト・JSON・XML・メールの中に base64 で埋め込まれた中身（添付ファイル・画像・文書）を、行ごとに受け取って
+    取り出し、検査する。
+
+    連続する「base64 だけの行」は1つの塊につなぎ（少しずつ読む経路では、読みの区切りをまたいでもつなぐ）、
+    行の中の長い並び（data=… や JSON の値）も拾う。読み終えたら finish を呼ぶ（最後の塊を開き、補足と理由を書く）。
+    """
+
+    def __init__(self, ctx: ScanContext, blob: Blob, item: ItemResult, depth: int):
+        self.ctx, self.blob, self.item, self.depth = ctx, blob, item, depth
+        self.block: list[str] = []
+        self.block_chars = 0
+        self.in_block = False
+        self.block_too_big = False
+        self.block_upper = self.block_lower = False  # 塊に大文字・小文字が出たか（両方無い羅列は base64 とみなさない）
+        self.n = 0
+        self.over_limit = False  # B64_LIMIT 件を超えた（以降は開かない）
+        self.too_big = 0  # 大きすぎて開かなかった塊の数
+
+    def feed(self, line: str) -> None:
+        s = line.strip()
+        if RE_B64_LINE.fullmatch(s):
+            self._append(s)
+            return
+        if self.in_block and RE_B64_LAST_LINE.fullmatch(s):
+            self._append(s)
+            self._end_block()
+            return
+        if self.in_block:
+            self._end_block()
+        for m in RE_B64_INLINE.finditer(line):
+            self._open(m.group(0))
+
+    def _append(self, s: str) -> None:
+        self.in_block = True
+        if not self.block_upper and RE_UPPER.search(s):
+            self.block_upper = True
+        if not self.block_lower and RE_LOWER.search(s):
+            self.block_lower = True
+        if self.block_too_big or self.over_limit:
+            return  # 上限を超えた塊・もう開かない塊は、終わりまで読み流すだけ
+        self.block_chars += len(s)
+        if self.block_chars > B64_BLOCK_MAX_CHARS:
+            self.block_too_big = True
+            self.block = []  # つないだ行を手放す
+            return
+        self.block.append(s)
+
+    def _end_block(self) -> None:
+        cand = "".join(self.block)
+        too_big = self.block_too_big and self.block_upper and self.block_lower  # UUID・16進の羅列は数えない
+        self.block, self.block_chars, self.in_block, self.block_too_big = [], 0, False, False
+        self.block_upper = self.block_lower = False
+        if too_big:
+            self.too_big += 1
+        elif cand:
+            self._open(cand)  # つないだ行は先に手放してから開く（入れ子の検査の間のメモリを減らす）
+
+    def _open(self, cand: str) -> None:
+        if self.over_limit:
+            return
+        if len(cand) > B64_BLOCK_MAX_CHARS:
+            if RE_UPPER.search(cand) and RE_LOWER.search(cand):
+                self.too_big += 1
+            return
         data = _b64_decode(cand)
         if not data or len(data) < 32:
-            continue
+            return
         looks_file = any(data.startswith(mg) for mg in MAGICS)
         if not looks_file:
             # ファイルの目印が無いものは、UTF-8 の文字として素直に読めるときだけ埋め込みとみなす
@@ -176,28 +221,52 @@ def scan_embedded_base64(ctx: ScanContext, blob: Blob, item: ItemResult, text: s
                 except UnicodeDecodeError:
                     continue
             if decoded is None or not decoded:
-                continue
+                return
             good = sum(1 for c in decoded if c.isprintable() or c in "\r\n\t")
             if good / max(1, len(decoded)) < 0.9:
-                continue  # 中身がファイルでも文字でもない（ハッシュ・鍵など）
-        if n >= B64_LIMIT:
+                return  # 中身がファイルでも文字でもない（ハッシュ・鍵など）
+        if self.n >= B64_LIMIT:
+            self.over_limit = True
+            return
+        self.n += 1
+        self.ctx.scan_nested(
+            f"{self.blob.display}!（base64 の埋め込み {self.n}）",
+            data=data,
+            depth=self.depth + 1,
+            name_hint=f"embedded{self.n}.bin",
+        )
+
+    def finish(self) -> None:
+        if self.in_block:
+            self._end_block()
+        if self.n:
+            self.item.notes.append(f"base64 で埋め込まれた中身 {self.n} 件を取り出して検査した")
+        reasons = []
+        if self.over_limit:
+            reasons.append(f"base64 の埋め込みが {B64_LIMIT} 件を超えたため、{B64_LIMIT + 1} 件目以降は検査していない")
+        if self.too_big:
+            reasons.append(
+                f"base64 の塊 {self.too_big} 件は大きすぎる（{B64_BLOCK_MAX_CHARS:,} 字超）ため、取り出して検査していない"
+            )
+        if reasons:
             from ..engine import PartialScan
 
-            raise PartialScan(
-                f"base64 の埋め込みが {B64_LIMIT} 件を超えたため、{B64_LIMIT + 1} 件目以降は検査していない"
-            )
-        n += 1
-        ctx.scan_nested(
-            f"{blob.display}!（base64 の埋め込み {n}）", data=data, depth=depth + 1, name_hint=f"embedded{n}.bin"
-        )
-    if n:
-        item.notes.append(f"base64 で埋め込まれた中身 {n} 件を取り出して検査した")
+            raise PartialScan("。".join(reasons))
 
 
-def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector) -> None:
+def scan_embedded_base64(ctx: ScanContext, blob: Blob, item: ItemResult, text: str, depth: int) -> None:
+    """テキスト・JSON・XML・メールの中に base64 で埋め込まれた中身（添付ファイル・画像・文書）を取り出して検査する。"""
+    opener = _B64Opener(ctx, blob, item, depth)
+    for line in text.splitlines():
+        opener.feed(line)
+    opener.finish()
+
+
+def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int = 0) -> None:
     """巨大なテキストを、文字コードを先頭で判定してから少しずつ読む（表なら列見出しつきで）。
 
-    丸ごと読む経路と違い、埋め込まれた base64（添付など）は見ない（README の「できないこと」に書いてある）。
+    埋め込まれた base64（添付など）も、読みながら行ごとに `_B64Opener` へ渡して開く（丸ごと読む経路と同じ。
+    pg_dump のデータファイルは丸ごと読む経路でも開かないので、ここでも開かない）。
     """
     import csv
     import io
@@ -207,7 +276,14 @@ def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Colle
     with blob.open() as raw:
         stream = io.TextIOWrapper(raw, encoding=enc, errors="replace", newline="")
         sample = stream.read(1024 * 1024)
-        if sample and not sample.endswith(("\n", "\r")):
+        if sample.endswith("\r"):
+            # CRLF の「\r」と「\n」の間で切れたら「\n」も見本に入れる（続きの頭が「\n」だけの空の行になり、
+            # base64 の行の続きがそこで切れて2つの塊に割れるため）。CR だけの改行なら次の行の頭を読んだことになる
+            nxt = stream.read(1)
+            sample += nxt
+            if nxt and nxt != "\n":
+                sample += stream.readline(4 * 1024 * 1024)
+        elif sample and not sample.endswith("\n"):
             sample += stream.readline(
                 4 * 1024 * 1024
             )  # 見本の終わりで行を2つに割らない（改行の無い巨大な1行は打ち切る）
@@ -228,25 +304,33 @@ def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Colle
 
             scan_copy_rows(copy_lines(), table, columns, col, item)
             return
+        opener = _B64Opener(ctx, blob, item, depth)
         if blob.ext in SQL_EXTS or looks_like_sql(sample):
             item.method = f"巨大な SQL（{enc}）を少しずつ読み取り"
             col.pos_layout = "sqldump"
 
             def sql_lines():
                 for ln in io.StringIO(sample, newline=""):
+                    opener.feed(ln)
                     yield ln.rstrip("\r\n")
                 for ln in rest:
+                    opener.feed(ln)
                     yield ln.rstrip("\r\n")
 
             scan_sql_lines(sql_lines(), col, item)
+            opener.finish()
             return
         if blob.ext in (".csv", ".tsv", ".tab") or (blob.ext not in SOURCE_EXTS and _looks_tabular(sample)):
             delim = "\t" if sample.count("\t") > sample.count(",") else ","
             csv.field_size_limit(2**31 - 1)
 
             def lines():
-                yield from io.StringIO(sample)
-                yield from rest
+                for ln in io.StringIO(sample, newline=""):
+                    opener.feed(ln)
+                    yield ln
+                for ln in rest:
+                    opener.feed(ln)
+                    yield ln
 
             from openpyxl.utils import get_column_letter
 
@@ -257,6 +341,7 @@ def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Colle
                 method="区切り文字の表",
             )
             item.method = f"巨大な表（{enc}）を少しずつ読み取り"
+            opener.finish()
             return
         line_no = 0
         buf: list[str] = []
@@ -274,16 +359,19 @@ def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Colle
                 )
                 buf = []
 
-        for ln in io.StringIO(sample):
+        for ln in io.StringIO(sample, newline=""):  # CR だけの改行も続き（rest）と同じく行に分ける
             line_no += 1
             buf.append(ln)
+            opener.feed(ln)
         for ln in rest:
             line_no += 1
             buf.append(ln)
+            opener.feed(ln)
             if len(buf) >= 5000:
                 flush()
         flush()
         item.method = f"巨大なテキスト（{enc}）を少しずつ読み取り（{line_no:,}行）"
+        opener.finish()
 
 
 # ソースの行の印（拡張子の無い・.txt に写したソースを、表と読み違えないため）。表の1列目が英単語（return・Function・

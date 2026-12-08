@@ -1342,7 +1342,7 @@ function renderRemedyForm(topPath, a, btn, itemPath = "", gpsEntry = false) {
     <div class="item-card rm-card">
       <h4>対処する <span class="small muted">（${esc(leafName(topPath))}${innerName ? ` の中の ${esc(innerName)}` : ""}）</span></h4>
       <p class="small muted">選んで実行したときだけ書き換えます。元のファイルはごみ箱へ送ります（ごみ箱から戻せます）。ごみ箱の無い場所では元は残りません。</p>
-      ${gpsEntry && !a.methods.strip_photo_meta ? '<p class="msg error small">この写真は中身が JPEG・PNG ではないため、撮影場所をここでは消せません。Windows ならファイルを右クリック →「プロパティ」→「詳細」→「プロパティや個人情報を削除」で消せます</p>' : ""}
+      ${gpsEntry && !a.methods.strip_photo_meta ? '<p class="msg error small">この写真は中身が JPEG・PNG・WebP ではないため、撮影場所をここでは消せません。Windows ならファイルを右クリック →「プロパティ」→「詳細」→「プロパティや個人情報を削除」で消せます</p>' : ""}
       <details class="small muted rm-more"><summary>詳しく</summary>
         <p>自動では何も変わりません。個人情報のファイルを手元のディスクへ写さないため、元の写しは作りません。</p>
         <p>元のファイル（zip・7z・rar など圧縮ファイルの中のファイルなら、その圧縮ファイル）は、ごみ箱のある場所では、同じフォルダの中で「元の名前（対処前 日時）」に名前を変えてからごみ箱へ送ります。ごみ箱からその名前で戻せます。</p>

@@ -657,10 +657,55 @@ def handle_eml(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
     data = blob.read_all()
     item.method = "メールのヘッダー・本文・添付"
     try:
-        _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.default), blob.display, col, depth)
+        signs = _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.default), blob.display, col, depth)
     except _MAIL_PARSE_ERRORS:
         # 壊れた見出しで新しい解析が落ちたら、見出しを細かく解かない旧い読み方で読み直す（それでも落ちれば理由にする）
-        _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.compat32), blob.display, col, depth)
+        signs = _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.compat32), blob.display, col, depth)
+    if signs:
+        from ..engine import PartialScan
+
+        raise PartialScan(
+            f"メールが途中で切れているらしく（{'・'.join(signs)}）、読めた部分だけ検査した。"
+            "切れた後ろの本文・添付は見ていないので、メールのソフトから保存し直すか、コピーし直して検査してください"
+        )
+
+
+def _mail_cut_signs(msg) -> list[str]:
+    """メールが途中で切れた印（email の解析が残す誤りの印）を、人に見せる言葉で返す。
+
+    添付の誤りの印は、復号（get_payload(decode=True)）の後に付くので、本文・添付を読んだ後に呼ぶ。
+    転送メール（message/rfc822）の中は数えない（外は最後まで読めていて、外を取り直しても変わらないため）。
+    base64 の「=」の欠けは、閉じの境界が揃った multipart の中なら切れ目ではなく書き手の癖なので数えない。
+    途中で切れても印の残らない形（区切りの無い1部品のメールが4文字の区切りで終わる等）は見分けられない。
+    """
+    parts: list = []
+
+    def walk(part) -> None:
+        parts.append(part)
+        if part.get_content_type() == "message/rfc822":
+            return
+        payload = part.get_payload()
+        if isinstance(payload, list):
+            for sub in payload:
+                walk(sub)
+
+    walk(msg)
+    no_close = any(isinstance(d, email.errors.CloseBoundaryNotFoundDefect) for p in parts for d in p.defects)
+    b64_counts = no_close or not msg.is_multipart()
+    signs: list[str] = []
+    for part in parts:
+        for d in part.defects:
+            if isinstance(d, email.errors.CloseBoundaryNotFoundDefect):
+                sign = "部品の閉じの境界が無い"
+            elif b64_counts and isinstance(
+                d, (email.errors.InvalidBase64PaddingDefect, email.errors.InvalidBase64LengthDefect)
+            ):
+                sign = "本文か添付の base64 が途中で終わっている"
+            else:
+                continue
+            if sign not in signs:
+                signs.append(sign)
+    return signs
 
 
 # 値を検査しない見出し（配送・署名・作りの機械の値。数が多く、乱れた文字列が番号の誤検出の元になる）
@@ -740,8 +785,8 @@ def _header_text(value) -> str:
         return text
 
 
-def _scan_mail(ctx: ScanContext, msg, display: str, col: Collector, depth: int, label: str = "") -> None:
-    """1通のメールのヘッダー・本文・添付を検査する。
+def _scan_mail(ctx: ScanContext, msg, display: str, col: Collector, depth: int, label: str = "") -> list[str]:
+    """1通のメールのヘッダー・本文・添付を検査し、途中で切れた印（_mail_cut_signs）を返す。
 
     label はメールの束の中の場所（「3通目（2026-12-09 10:00）」など）。1通だけのファイルなら空。
     """
@@ -795,6 +840,7 @@ def _scan_mail(ctx: ScanContext, msg, display: str, col: Collector, depth: int, 
         if ctype == "text/html":
             text = markup_to_text(text)
         col.add_lines(text, location_prefix=f"{where}本文 ", method="本文")
+    return _mail_cut_signs(msg)
 
 
 # mbox の区切りの行（「From 送り主 曜日 月 日 時刻 [時差] 年」。Thunderbird は送り主を「-」と書き、
@@ -851,22 +897,28 @@ def handle_mbox(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, 
     n = 0
     skipped: list[str] = []  # 大きすぎて読み流したメールの場所
     broken: list[str] = []  # 解けなかったメールの場所（文字として読める部分だけ検査した）
+    cut: list[tuple[int, str, list[str]]] = []  # 途中で切れた印のあるメール（何通目・場所・印）
     first: bytes | None = None  # 1通目は、2通目が来るか読み終えるまで持つ（1通だけかが分からないため）
+
+    def note_cut(number: int, label: str, signs: list[str]) -> None:
+        if signs:
+            cut.append((number, label, signs))
 
     def scan(data: bytes, number: int, multi: bool) -> None:
         label = _mail_label(number, data[:65536]) if multi else ""
         try:
             msg = email.message_from_bytes(data, policy=email.policy.default)
-            _scan_mail(ctx, msg, blob.display, col, depth, label)
+            note_cut(number, label, _scan_mail(ctx, msg, blob.display, col, depth, label))
             return
         except _MAIL_PARSE_ERRORS:
             pass
         try:
             # 見出しの壊れた1通（新しい見出しの解析が IndexError などで落ちる）は、見出しを細かく解かない
             # 旧い読み方で読み直す（添付も開ける）。途中までの検出と重なっても、同じ場所の同じ値になる
-            _scan_mail(
+            signs = _scan_mail(
                 ctx, email.message_from_bytes(data, policy=email.policy.compat32), blob.display, col, depth, label
             )
+            note_cut(number, label, signs)
             return
         except _MAIL_PARSE_ERRORS:
             if not multi:
@@ -943,10 +995,26 @@ def handle_mbox(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, 
             f"見出しの壊れたメール {len(broken)} 通（{_few(broken)}）は、メールとして解けず文字として読める部分だけ検査した。"
             "メールのソフトで開けるなら、そのメールを eml として保存して検査してください"
         )
+    # ファイルの切れ目で切れうるのは最後の1通だけ。途中の1通の印は書き手の作りの癖のことが多いので、注記に留める
+    middle = [(label, signs) for number, label, signs in cut if number != n]
+    if middle:
+        marks = dict.fromkeys(s for _, signs in middle for s in signs)  # 並びを保って重ねない
+        item.notes.append(
+            f"形の崩れたメール {len(middle)} 通（{_few([label for label, _ in middle])}）があった"
+            f"（{'・'.join(marks)}）。送り手のソフトの癖のことが多く、読めた部分を検査した。"
+            "メールのソフトで開いて本文や添付が欠けて見えたら、そのメールを eml として保存して検査してください"
+        )
+    last = [signs for number, _, signs in cut if number == n]
+    if last:
+        which = f"最後のメール（{_few([label for number, label, _ in cut if number == n])}）" if n > 1 else "メール"
+        reasons.append(
+            f"{which}が途中で切れているらしく（{'・'.join(last[0])}）、読めた部分だけ検査した。"
+            "切れた後ろの本文・添付は見ていないので、メールのソフトから保存し直すか、コピーし直して検査してください"
+        )
     if reasons:
         from ..engine import PartialScan
 
-        raise PartialScan("。".join(reasons) + "（ほかのメールは検査した）")
+        raise PartialScan("。".join(reasons) + ("（ほかのメールは検査した）" if n > 1 else ""))
 
 
 def _few(labels: list[str], limit: int = 5) -> str:

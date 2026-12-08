@@ -1007,6 +1007,7 @@ async function openDetail(topPath) {
       ${fileInfo}
       <button type="button" id="btn-copy-path">パスをコピー</button>
       ${fileRow && fileRow.n_findings ? '<button type="button" id="btn-remedy" title="検出した個人情報を削除・置き換えます（元はごみ箱へ送ります。自動では何も変わりません）">対処する…</button>' : ""}
+      ${fileRow && !fileRow.n_findings && fileRow.gps_photo ? '<button type="button" id="btn-remedy" data-gps="1" title="写真の撮影場所（GPS）を、撮影日時・機種などの写真の情報と一緒に消します（元はごみ箱へ送ります。自動では何も変わりません）">対処する（撮影場所などの写真の情報を消す）…</button>' : ""}
       ${state.desktop ? '<button type="button" id="btn-reveal">エクスプローラーで場所を開く</button>' : ""}
       <span id="detail-msg" class="msg small" role="status"></span>
     </div>
@@ -1037,7 +1038,7 @@ async function openDetail(topPath) {
   });
   rmToken++; // 前のファイルの対処の画面の状態確認を止める
   const remedyBtn = $("#btn-remedy");
-  if (remedyBtn) remedyBtn.addEventListener("click", () => { remedyBtn.disabled = true; startRemedy(topPath, "", remedyBtn); });
+  if (remedyBtn) remedyBtn.addEventListener("click", () => { remedyBtn.disabled = true; startRemedy(topPath, "", remedyBtn, remedyBtn.dataset.gps === "1"); });
   // 書庫の中のファイル（外!内 のパスの項目）を対象にした対処
   $("#detail-body").querySelectorAll(".rm-item").forEach((b) => b.addEventListener("click", () => {
     b.disabled = true;
@@ -1290,7 +1291,8 @@ function remainingText(r) {
   return `全体 ${fmtNum(r.total)} 件（選んだ分 ${fmtNum(r.selected)} 件）`;
 }
 
-async function startRemedy(topPath, itemPath = "", btn = null) {
+// gpsEntry は、検出の無い写真の「対処する（撮影場所などの写真の情報を消す）…」から開いたか
+async function startRemedy(topPath, itemPath = "", btn = null, gpsEntry = false) {
   const area = $("#rm-area");
   const mine = ++rmToken;
   const alive = () => rmToken === mine && $("#detail-dialog").open;
@@ -1314,10 +1316,10 @@ async function startRemedy(topPath, itemPath = "", btn = null) {
     $("#rm-close").addEventListener("click", () => { area.innerHTML = ""; if (btn) btn.disabled = false; });
     return;
   }
-  renderRemedyForm(topPath, a, btn, itemPath);
+  renderRemedyForm(topPath, a, btn, itemPath, gpsEntry);
 }
 
-function renderRemedyForm(topPath, a, btn, itemPath = "") {
+function renderRemedyForm(topPath, a, btn, itemPath = "", gpsEntry = false) {
   const area = $("#rm-area");
   const id = encodeURIComponent(state.jobId);
   const types = state.info.pii_types || {};
@@ -1340,6 +1342,7 @@ function renderRemedyForm(topPath, a, btn, itemPath = "") {
     <div class="item-card rm-card">
       <h4>対処する <span class="small muted">（${esc(leafName(topPath))}${innerName ? ` の中の ${esc(innerName)}` : ""}）</span></h4>
       <p class="small muted">選んで実行したときだけ書き換えます。元のファイルはごみ箱へ送ります（ごみ箱から戻せます）。ごみ箱の無い場所では元は残りません。</p>
+      ${gpsEntry && !a.methods.strip_photo_meta ? '<p class="msg error small">この写真は中身が JPEG・PNG ではないため、撮影場所をここでは消せません。Windows ならファイルを右クリック →「プロパティ」→「詳細」→「プロパティや個人情報を削除」で消せます</p>' : ""}
       <details class="small muted rm-more"><summary>詳しく</summary>
         <p>自動では何も変わりません。個人情報のファイルを手元のディスクへ写さないため、元の写しは作りません。</p>
         <p>元のファイル（zip・7z・rar など圧縮ファイルの中のファイルなら、その圧縮ファイル）は、ごみ箱のある場所では、同じフォルダの中で「元の名前（対処前 日時）」に名前を変えてからごみ箱へ送ります。ごみ箱からその名前で戻せます。</p>

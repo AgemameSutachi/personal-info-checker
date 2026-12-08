@@ -1,13 +1,15 @@
-"""写真（JPEG・PNG・WebP）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
+"""写真（JPEG・PNG・WebP・TIFF）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
 
 検査では、写真に人が書き込む文字（撮影者・説明・作成者の連絡先・写っている人など）を検出する（formats.misc の scan_exif・scan_xmp）。
 その対処として、ファイルの作りの中の「情報の塊」だけを取り除き、画像のデータ（JPEG の圧縮したデータ・PNG の IDAT・
-WebP の VP8／VP8L）はバイト列のまま写す。消えた後に元と同じ画素に戻るかは、両方を PIL で開いて画素を比べて確かめる（違えば書き換えない）。
+WebP の VP8／VP8L・TIFF のストリップとタイル）はバイト列のまま写す。消えた後に元と同じ画素に戻るかは、両方を PIL で開いて
+画素を比べて確かめる（違えば書き換えない）。
 
 残すもの: 向き（EXIF の Orientation。向きを失うと横倒しで表示される）・色の情報（ICC・sRGB・ガンマなど）・
-JFIF と Adobe の印（色の変換の決まりで、無くすと色が変わる）・APNG と WebP の動きの情報。
+JFIF と Adobe の印（色の変換の決まりで、無くすと色が変わる）・APNG と WebP の動きの情報・TIFF の全部のページ。
 消すもの: EXIF（GPS・撮影日時・機種・サムネイルを含む）・XMP（拡張 XMP を含む）・IPTC（Photoshop の情報）・コメント・
-そのほかの道具の独自の塊（JPEG の APP3〜APP13・APP15、PNG の tEXt・zTXt・iTXt・eXIf・知らない塊、WebP の知らない塊）・
+そのほかの道具の独自の塊（JPEG の APP3〜APP13・APP15、PNG の tEXt・zTXt・iTXt・eXIf・知らない塊、WebP の知らない塊、
+TIFF の説明・撮影者・機種・日時・道具の名前などの項目と縮小版などの別の画像）・
 画像の終わりの後ろに付いたデータ（JPEG の連写・深度・HDR の明るさの別の画像など。そこにも写真の情報が入るため）。
 """
 
@@ -53,6 +55,73 @@ WEBP_KEEP = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ICCP", b"ANIM", b"ANMF"}
 WEBP_FRAME_KEEP = {b"ALPH", b"VP8 ", b"VP8L"}  # 動きのフレーム（ANMF）の中で残す塊
 _VP8X_EXIF = 0x08  # VP8X の旗の EXIF・XMP の印（塊を消したら旗も下ろす）
 _VP8X_XMP = 0x04
+# 残す TIFF の項目（画像を解くのに要るもの・向き・解像度・ページの番号・色）。これ以外（説明・撮影者・機種・日時・
+# 道具の名前・EXIF と GPS の段・XMP・IPTC・Photoshop の情報・縮小版などの別の画像（SubIFDs）・知らない項目）は消す
+TIFF_KEEP = {
+    254,  # NewSubfileType
+    255,  # SubfileType
+    256,  # ImageWidth
+    257,  # ImageLength
+    258,  # BitsPerSample
+    259,  # Compression
+    262,  # PhotometricInterpretation
+    263,  # Threshholding
+    264,  # CellWidth
+    265,  # CellLength
+    266,  # FillOrder
+    273,  # StripOffsets
+    274,  # Orientation
+    277,  # SamplesPerPixel
+    278,  # RowsPerStrip
+    279,  # StripByteCounts
+    280,  # MinSampleValue
+    281,  # MaxSampleValue
+    282,  # XResolution
+    283,  # YResolution
+    284,  # PlanarConfiguration
+    290,  # GrayResponseUnit
+    291,  # GrayResponseCurve
+    292,  # T4Options
+    293,  # T6Options
+    296,  # ResolutionUnit
+    297,  # PageNumber
+    301,  # TransferFunction
+    317,  # Predictor
+    318,  # WhitePoint
+    319,  # PrimaryChromaticities
+    320,  # ColorMap
+    321,  # HalftoneHints
+    322,  # TileWidth
+    323,  # TileLength
+    324,  # TileOffsets
+    325,  # TileByteCounts
+    332,  # InkSet
+    334,  # NumberOfInks
+    336,  # DotRange
+    338,  # ExtraSamples
+    339,  # SampleFormat
+    340,  # SMinSampleValue
+    341,  # SMaxSampleValue
+    342,  # TransferRange
+    347,  # JPEGTables
+    529,  # YCbCrCoefficients
+    530,  # YCbCrSubSampling
+    531,  # YCbCrPositioning
+    532,  # ReferenceBlackWhite
+    34675,  # ICC（色）
+}
+# TIFF の値の種類ごとの1つの大きさ（BYTE・ASCII・SHORT・LONG・RATIONAL・SBYTE・UNDEFINED・SSHORT・SLONG・
+# SRATIONAL・FLOAT・DOUBLE・IFD）
+_TIFF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+# 画像のデータの置き場（位置の項目 → 長さの項目）。組み直すときに中身を写して位置を付け替える
+_TIFF_DATA_TAGS = {273: 279, 324: 325}
+_TIFF_SUB_IFDS = 330  # 縮小版などの別の画像の目録（SubIFDs）。消す
+_TIFF_OLD_JPEG = 513  # 古い JPEG 圧縮の画像の置き場（JPEGInterchangeFormat）。組み直しに対応しない
+_TIFF_NEW_SUBFILE = 254  # NewSubfileType（1 の位が立てば縮小版）
+_TIFF_DNG_VERSION = 50706  # DNG の版（撮影したままの写真）
+_TIFF_LAYERS = 37724  # Photoshop のレイヤーの本体（ImageSourceData）
+_TIFF_GEO = {33550, 33922, 34264, 34735, 34736, 34737}  # GeoTIFF の地図の位置合わせ
+MAX_TIFF_PAGES = 10000  # たどる IFD（ページ）の数の上限（輪になった作りで止まらないため）
 # 長さを持たない JPEG の印（TEM・RSTn）
 _JPEG_STANDALONE = {0x01, *range(0xD0, 0xD8)}
 
@@ -287,6 +356,195 @@ def strip_webp(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
     return out, {"meta_blocks": removed, "trailer_bytes": len(data) - riff_end}
 
 
+def is_tiff(data: bytes) -> bool:
+    """TIFF（BigTIFF を含む）か。"""
+    return data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+
+
+def _tiff_ifd(data: bytes, endian: str, pos: int) -> tuple[list[tuple[int, int, int, bytes]], int]:
+    """pos の IFD の項目を（番号, 種類, 数, 値のバイト列）で並べ、次の IFD の位置と返す。作りが壊れていれば RemedyError。
+
+    値が4バイトに収まらなければ、書かれた位置から読む。知らない種類の値は b"" にする（残す項目なら呼び出し側で断る）。
+    値の位置がファイルの外なら None にする（消す項目なら読まずに済むので、残す項目のときだけ呼び出し側で断る）。
+    """
+    if pos + 2 > len(data):
+        raise RemedyError("TIFF のページの目録（IFD）の位置が正しくありません（元のファイルは変えていません）")
+    (n,) = struct.unpack_from(endian + "H", data, pos)
+    if pos + 2 + 12 * n + 4 > len(data):
+        raise RemedyError("TIFF のページの目録（IFD）が途中で切れています（元のファイルは変えていません）")
+    entries = []
+    for i in range(n):
+        tag, typ, count, raw = struct.unpack_from(endian + "HHI4s", data, pos + 2 + 12 * i)
+        size = _TIFF_TYPE_SIZE.get(typ)
+        if size is None:
+            entries.append((tag, typ, count, b""))
+            continue
+        nbytes = size * count
+        if nbytes <= 4:
+            value = raw[:nbytes]
+        else:
+            (offset,) = struct.unpack(endian + "I", raw)
+            value = bytes(data[offset : offset + nbytes]) if offset + nbytes <= len(data) else None
+        entries.append((tag, typ, count, value))
+    (next_ifd,) = struct.unpack_from(endian + "I", data, pos + 2 + 12 * n)
+    return entries, next_ifd
+
+
+def _tiff_ints(endian: str, typ: int, count: int, value: bytes | None) -> list[int]:
+    """SHORT・LONG（・IFD）の値の並びを数の並びにする。それ以外の種類・読めない値なら RemedyError。"""
+    if value is None:
+        raise RemedyError("TIFF の項目の値の位置が正しくありません（元のファイルは変えていません）")
+    if typ == 3:
+        return list(struct.unpack(f"{endian}{count}H", value))
+    if typ in (4, 13):
+        return list(struct.unpack(f"{endian}{count}I", value))
+    raise RemedyError("TIFF の画像のデータの位置の書き方が正しくありません（元のファイルは変えていません）")
+
+
+def _tiff_reduced(endian: str, tags: dict) -> bool:
+    """NewSubfileType（254）の 1 の位（縮小版の印）が立っているか。無い・空・読めない書き方なら False（縮小版でない）。"""
+    if _TIFF_NEW_SUBFILE not in tags:
+        return False
+    typ, count, value = tags[_TIFF_NEW_SUBFILE]
+    fmt = {1: "B", 3: "H", 4: "I"}.get(typ)
+    if fmt is None or not count or value is None or len(value) < struct.calcsize(fmt):
+        return False
+    return bool(struct.unpack_from(endian + fmt, value)[0] & 1)
+
+
+def _tiff_check_main_image(data: bytes, endian: str, tags: dict, first: bool) -> None:
+    """写真の本体がページの外（SubIFDs）にある TIFF・編集ソフトのレイヤーを持つ TIFF なら断る。
+
+    DNG・NEF などの RAW は、最初のページが縮小のプレビューで本体が SubIFDs にある。SubIFDs は縮小版として消すので、
+    そのまま組み直すと本体が消え、画素の比べ（ページ同士）も通ってしまう。Photoshop のレイヤー（37724）も、
+    合成した画像は同じなので比べが通ったまま消える。どちらも消してよいか分からないので、書き換えない。
+    """
+    raw_msg = (
+        "本体の画像がページの外にある TIFF（撮影したままの写真の DNG などの RAW など）は、本体の画像を消してしまうため"
+        "写真の情報を消せません。ファイルの削除はできます"
+    )
+    if _TIFF_DNG_VERSION in tags:
+        raise RemedyError(raw_msg)
+    if first and _tiff_reduced(endian, tags):
+        raise RemedyError(raw_msg)  # 最初のページが縮小版＝本体はほかにある
+    if _TIFF_SUB_IFDS in tags:
+        for sub in set(_tiff_ints(endian, *tags[_TIFF_SUB_IFDS])):  # 同じ位置を何度も読まない（細工で時間を食わない）
+            sub_tags = {t: (ty, c, v) for t, ty, c, v in _tiff_ifd(data, endian, sub)[0]}
+            if not _tiff_reduced(endian, sub_tags):
+                raise RemedyError(raw_msg)  # 縮小版の印の無い別の画像＝本体
+    if _TIFF_LAYERS in tags:
+        raise RemedyError(
+            "編集ソフトのレイヤーを持つ TIFF は、レイヤーまで消えてしまうため写真の情報を消せません。"
+            "ファイルの削除はできます"
+        )
+
+
+def strip_tiff(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
+    """TIFF から写真の情報の項目を取り除き、組み直したバイト列と、取り除いた項目の数を返す。
+
+    各ページ（IFD のつながり）の項目のうち TIFF_KEEP だけを残し、画像のデータ（ストリップ・タイル）はバイト列のまま
+    新しい位置へ写す。消した項目の値・EXIF と GPS の段・縮小版などの別の画像は、組み直したファイルに写らない
+    （その場で項目だけを外すと、値のバイトがファイルの中に残るため）。向き（Orientation）は残す項目なので、
+    orientation（ほかの形式とそろえた引数）は使わない。BigTIFF と古い JPEG 圧縮の TIFF には対応しない。
+    """
+    if not is_tiff(data):
+        raise RemedyError("TIFF の始まりの印がありません（元のファイルは変えていません）")
+    if data[2:4] in (b"+\x00", b"\x00+"):
+        raise RemedyError("BigTIFF（4GB を超えられる TIFF）の写真の情報は消せません。ファイルの削除はできます")
+    if len(data) < 8:
+        raise RemedyError("TIFF の見出しが途中で切れています（元のファイルは変えていません）")
+    endian = "<" if data[:2] == b"II" else ">"
+    (pos,) = struct.unpack_from(endian + "I", data, 4)
+    out = bytearray(data[:4]) + struct.pack(endian + "I", 0)
+    # 組み直しは元より大きくならないはず（位置の数の幅が SHORT→LONG で倍になる分と詰め物だけ）。細工した作り
+    # （同じ領域を指す何千ものストリップ）で際限なく膨らまないよう、上限を超えたら断る
+    limit = 2 * len(data) + 4096
+    link_at = 4  # 次の IFD の位置を書き込む場所（最初は見出しの中）
+    removed = 0
+    sub_images = 0  # 消した縮小版などの別の画像（SubIFDs）の数
+    geo = False  # 消した項目に GeoTIFF の地図の位置合わせがあったか
+    copied: dict[tuple[int, int], int] = {}  # 写した画像のデータ（元の位置, 長さ）→ 新しい位置
+    visited: set[int] = set()
+    while pos:
+        if pos in visited:
+            raise RemedyError("TIFF のページのつながりが輪になっています（元のファイルは変えていません）")
+        if len(visited) >= MAX_TIFF_PAGES:
+            raise RemedyError(
+                f"TIFF のページが多すぎる（{MAX_TIFF_PAGES:,} 超）ため、写真の情報を消せません。ファイルの削除はできます"
+            )
+        entries, next_ifd = _tiff_ifd(data, endian, pos)
+        tags = {tag: (typ, count, value) for tag, typ, count, value in entries}
+        if len(tags) != len(entries):
+            raise RemedyError("TIFF の同じ項目が重なっています（元のファイルは変えていません）")
+        if _TIFF_OLD_JPEG in tags:
+            raise RemedyError("古い JPEG 圧縮の TIFF の写真の情報は消せません。ファイルの削除はできます")
+        _tiff_check_main_image(data, endian, tags, first=not visited)
+        visited.add(pos)
+        kept = []
+        for tag, typ, count, value in sorted(entries, key=lambda e: e[0]):
+            if tag not in TIFF_KEEP:
+                removed += 1
+                sub_images += count if tag == _TIFF_SUB_IFDS else 0
+                geo = geo or tag in _TIFF_GEO
+                continue
+            if typ not in _TIFF_TYPE_SIZE:
+                raise RemedyError("TIFF に読めない種類の値があります（元のファイルは変えていません）")
+            if value is None:
+                raise RemedyError("TIFF の項目の値の位置が正しくありません（元のファイルは変えていません）")
+            kept.append([tag, typ, count, value])
+        for off_tag, len_tag in _TIFF_DATA_TAGS.items():
+            if off_tag not in tags:
+                continue
+            if len_tag not in tags:
+                raise RemedyError("TIFF の画像のデータの長さの記録がありません（元のファイルは変えていません）")
+            offsets = _tiff_ints(endian, *tags[off_tag])
+            lengths = _tiff_ints(endian, *tags[len_tag])
+            if len(offsets) != len(lengths):
+                raise RemedyError("TIFF の画像のデータの位置と長さの数が合いません（元のファイルは変えていません）")
+            new_offsets = []
+            for offset, length in zip(offsets, lengths):
+                if offset + length > len(data):
+                    raise RemedyError("TIFF の画像のデータの位置が正しくありません（元のファイルは変えていません）")
+                if (offset, length) not in copied:
+                    if len(out) + length > limit:
+                        raise RemedyError(
+                            "TIFF の画像のデータの並びが正しくありません（同じ所を何度も指している。元のファイルは変えていません）"
+                        )
+                    if len(out) & 1:
+                        out += b"\x00"
+                    copied[(offset, length)] = len(out)
+                    out += data[offset : offset + length]
+                new_offsets.append(copied[(offset, length)])
+            for entry in kept:
+                if entry[0] == off_tag:
+                    entry[1], entry[3] = 4, struct.pack(f"{endian}{len(new_offsets)}I", *new_offsets)
+        # 4バイトに収まらない値を先に置き、その後ろに IFD を置く
+        packed = []
+        for tag, typ, count, value in kept:
+            if len(value) > 4:
+                if len(out) + len(value) > limit:
+                    raise RemedyError(
+                        "TIFF の項目の値の並びが正しくありません（同じ所を何度も指している。元のファイルは変えていません）"
+                    )
+                if len(out) & 1:
+                    out += b"\x00"
+                field = struct.pack(endian + "I", len(out))
+                out += value
+            else:
+                field = value.ljust(4, b"\x00")
+            packed.append(struct.pack(endian + "HHI", tag, typ, count) + field)
+        if len(out) & 1:
+            out += b"\x00"
+        struct.pack_into(endian + "I", out, link_at, len(out))
+        out += struct.pack(endian + "H", len(packed)) + b"".join(packed)
+        link_at = len(out)
+        out += struct.pack(endian + "I", 0)
+        pos = next_ifd
+    if not visited:
+        raise RemedyError("TIFF にページがありません（元のファイルは変えていません）")
+    return bytes(out), {"meta_blocks": removed, "trailer_bytes": 0, "sub_images": sub_images, "geo": geo}
+
+
 def _pixel_digest(data: bytes, all_frames: bool = False) -> tuple:
     """画像を解いて画素の形・大きさ・ハッシュとフレームの数を返す。解けなければ RemedyError。
 
@@ -362,10 +620,15 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
     elif is_webp(data):
         new, stats = strip_webp(data, orientation)
         others = "道具が付けたデータ"
+    elif is_tiff(data):
+        new, stats = strip_tiff(data, orientation)
+        others = "道具が付けたデータ"
     else:
-        raise RemedyError("写真の情報を消せるのは JPEG・PNG・WebP だけです。ファイルの削除はできます")
-    before = _pixel_digest(data, all_frames=is_webp(data))
-    after = _pixel_digest(new, all_frames=is_webp(data))
+        raise RemedyError("写真の情報を消せるのは JPEG・PNG・WebP・TIFF だけです。ファイルの削除はできます")
+    # フレームを組み直す WebP と、ページを組み直す TIFF は、全部のフレーム（ページ）の画素を比べる
+    all_frames = is_webp(data) or is_tiff(data)
+    before = _pixel_digest(data, all_frames=all_frames)
+    after = _pixel_digest(new, all_frames=all_frames)
     # JPEG の連写などの別の画像（MPO）は消すので、JPEG ではフレームの数は比べない。最初のフレームの画素が同じことを確かめる
     if before[:3] != after[:3] or (not data.startswith(b"\xff\xd8") and before[3] != after[3]):
         raise RemedyError("写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）")
@@ -384,4 +647,8 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
         notes.append("撮影場所（GPS）の情報も消しました")
     if orientation != 1:
         notes.append("写真の向きの情報だけは残しました（消すと横倒しで表示されるため）")
+    if stats.get("sub_images"):
+        notes.append("縮小版などの別の画像も取り除きました（そこにも写真が写っているため）")
+    if stats.get("geo"):
+        notes.append("地図の位置合わせの情報（GeoTIFF）も消しました（地図のソフトでは位置が合わなくなります）")
     return {"meta_blocks": stats["meta_blocks"], "bytes_removed": len(data) - len(new), "notes": notes}

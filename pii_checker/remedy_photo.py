@@ -1,9 +1,10 @@
-"""写真（JPEG・PNG・WebP・TIFF）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
+"""写真（JPEG・PNG・WebP・TIFF・HEIC・AVIF）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
 
 検査では、写真に人が書き込む文字（撮影者・説明・作成者の連絡先・写っている人など）を検出する（formats.misc の scan_exif・scan_xmp）。
 その対処として、ファイルの作りの中の「情報の塊」だけを取り除き、画像のデータ（JPEG の圧縮したデータ・PNG の IDAT・
 WebP の VP8／VP8L・TIFF のストリップとタイル）はバイト列のまま写す。消えた後に元と同じ画素に戻るかは、両方を PIL で開いて
-画素を比べて確かめる（違えば書き換えない）。
+画素を比べて確かめる（違えば書き換えない）。HEIC・AVIF は画像を解く部品が無いことが多いので、作りは組み直さず
+EXIF・XMP の項目の中身だけをその場で空にし、それ以外のバイトが元と同じことで確かめる（strip_heif）。
 
 残すもの: 向き（EXIF の Orientation。向きを失うと横倒しで表示される）・色の情報（ICC・sRGB・ガンマなど）・
 JFIF と Adobe の印（色の変換の決まりで、無くすと色が変わる）・APNG と WebP の動きの情報・TIFF の全部のページ。
@@ -21,6 +22,7 @@ import os
 import struct
 import zlib
 
+from .heif import is_heif
 from .remedy_write import RemedyError, Selection
 
 MAX_PHOTO_BYTES = 512 * 1024 * 1024  # 読み込む写真の大きさの上限（丸ごとメモリに載せるため）
@@ -545,6 +547,102 @@ def strip_tiff(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
     return bytes(out), {"meta_blocks": removed, "trailer_bytes": 0, "sub_images": sub_images, "geo": geo}
 
 
+def strip_heif(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
+    """HEIF（HEIC・AVIF）の写真の情報（EXIF・XMP の項目）の中身を、同じ長さの空の情報で塗りつぶす。
+
+    画像を解く部品（HEVC・AV1）はこの PC に無いことが多く、画素を比べて確かめられない。そこで箱の作りは組み直さず、
+    項目の置き場のバイトだけをその場で書き換え、それ以外のバイト（画像のデータ・箱の作り）は元のまま残す
+    （ファイルの大きさも変わらない）。EXIF は向きだけを持つ TIFF に、XMP は中身の無い塊に置き換え、残りは 0・空白で埋める。
+    置き場がほかの項目のデータや箱の作りと重なっているものは、塗ると画像が壊れうるので断る。
+    """
+    from . import heif
+
+    try:
+        layout = heif.read_layout(io.BytesIO(data), len(data))
+    except heif.HeifError as e:
+        raise RemedyError(f"{e}（元のファイルは変えていません）") from None
+    if not layout.items:
+        raise RemedyError("この HEIC・AVIF には、消せる写真の情報（EXIF・XMP）がありません。ファイルの削除はできます")
+    for item in layout.items:
+        for start, length in item.extents:
+            if heif.overlaps(layout.protected, start, start + length):
+                raise RemedyError(
+                    "写真の情報の置き場が画像のデータと重なっているため、消せません（元のファイルは変えていません）"
+                )
+    out = bytearray(data)
+    orientation_kept = True  # 向きだけの EXIF を置けたか（入りきらない小さな項目では向きも消える）
+    for item in layout.items:
+        total = item.length
+        if item.kind == "exif":
+            blank = b"\x00\x00\x00\x00" + minimal_exif_tiff(orientation)  # 頭 4 バイトは TIFF までの距離（0）
+            fill = b"\x00"
+        else:
+            pad = b" " * max(0, total - len(_EMPTY_XMP_HEAD) - len(_EMPTY_XMP_TAIL))
+            blank = _EMPTY_XMP_HEAD + pad + _EMPTY_XMP_TAIL
+            fill = b" "
+        if len(blank) > total:  # 入りきらない小さな項目は、全部を埋めるだけにする
+            blank = b""
+            orientation_kept = orientation_kept and item.kind != "exif"
+        blank = blank.ljust(total, fill)
+        pos = 0
+        for start, length in item.extents:
+            out[start : start + length] = blank[pos : pos + length]
+            pos += length
+    blanked = [extent for item in layout.items for extent in item.extents]
+    stats = {"meta_blocks": len(layout.items), "trailer_bytes": 0, "blanked": blanked}
+    return bytes(out), {**stats, "orientation_kept": orientation_kept}
+
+
+def _heif_leftover(new: bytes) -> bool:
+    """塗ったあとの HEIF に、項目の一覧に無い置き方の写真の情報（EXIF の印・XMP の塊）が残っているか。
+
+    検査は、項目に無い EXIF・XMP も印探しで読んで検出・撮影場所の補足にするので、塗った項目の外に残ったまま
+    「消した」と言わないよう、同じ印探しで確かめる。
+    """
+    from .formats.misc import _EXIF_SCAN_HEAD, _xmp_packets, exif_from_raw
+
+    head = new[:_EXIF_SCAN_HEAD]  # 検査と同じく先頭だけを探す（検査で出ないもので断らない）
+    return exif_from_raw(head) is not None or bool(_xmp_packets(head, limit=1))
+
+
+# HEIF の XMP の項目を塗りつぶすときの中身の無い塊（形は XMP のまま。間は空白で埋める）
+_EMPTY_XMP_HEAD = (
+    b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>' b'<x:xmpmeta xmlns:x="adobe:ns:meta/"/>'
+)
+_EMPTY_XMP_TAIL = b'<?xpacket end="w"?>'
+
+
+def _same_outside(old: bytes, new: bytes, blanked: list[tuple[int, int]]) -> bool:
+    """塗りつぶした置き場の外のバイトが、元と全部同じか（大きさも同じか）。"""
+    if len(old) != len(new):
+        return False
+    pos = 0
+    for start, length in sorted(blanked):
+        if old[pos:start] != new[pos:start]:
+            return False
+        pos = max(pos, start + length)
+    return old[pos:] == new[pos:]
+
+
+def _heif_exifs(data: bytes) -> list:
+    """HEIF の EXIF の項目を PIL の Exif にして返す。読めない項目は飛ばす。"""
+    from PIL import Image
+
+    from . import heif
+
+    f = io.BytesIO(data)
+    out = []
+    for item in heif.read_layout(f, len(data)).items:
+        if item.kind != "exif":
+            continue
+        tiff = heif.exif_tiff(heif.read_payload(f, item))
+        if tiff:
+            exif = Image.Exif()
+            exif.load(tiff)
+            out.append(exif)
+    return out
+
+
 def _pixel_digest(data: bytes, all_frames: bool = False) -> tuple:
     """画像を解いて画素の形・大きさ・ハッシュとフレームの数を返す。解けなければ RemedyError。
 
@@ -575,8 +673,12 @@ def _orientation(data: bytes) -> int:
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(data)) as im:
-            value = im.getexif().get(ORIENTATION_TAG)
+        if is_heif(data[:64]):
+            exifs = _heif_exifs(data)
+            value = exifs[0].get(ORIENTATION_TAG) if exifs else None
+        else:
+            with Image.open(io.BytesIO(data)) as im:
+                value = im.getexif().get(ORIENTATION_TAG)
     except Exception:  # noqa: BLE001  向きが読めなければ、そのままの向きとする
         return 1
     return value if isinstance(value, int) and 1 <= value <= 8 else 1
@@ -587,6 +689,8 @@ def _has_gps(data: bytes) -> bool:
     from PIL import Image
 
     try:
+        if is_heif(data[:64]):
+            return any(exif.get_ifd(GPS_IFD) for exif in _heif_exifs(data))
         with Image.open(io.BytesIO(data)) as im:
             return bool(im.getexif().get_ifd(GPS_IFD))
     except Exception:  # noqa: BLE001  壊れた EXIF の読み違いで止めない
@@ -623,15 +727,32 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
     elif is_tiff(data):
         new, stats = strip_tiff(data, orientation)
         others = "道具が付けたデータ"
+    elif is_heif(data[:64]):
+        new, stats = strip_heif(data, orientation)
+        others = "道具が付けたデータ"
     else:
-        raise RemedyError("写真の情報を消せるのは JPEG・PNG・WebP・TIFF だけです。ファイルの削除はできます")
-    # フレームを組み直す WebP と、ページを組み直す TIFF は、全部のフレーム（ページ）の画素を比べる
-    all_frames = is_webp(data) or is_tiff(data)
-    before = _pixel_digest(data, all_frames=all_frames)
-    after = _pixel_digest(new, all_frames=all_frames)
-    # JPEG の連写などの別の画像（MPO）は消すので、JPEG ではフレームの数は比べない。最初のフレームの画素が同じことを確かめる
-    if before[:3] != after[:3] or (not data.startswith(b"\xff\xd8") and before[3] != after[3]):
-        raise RemedyError("写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）")
+        raise RemedyError("写真の情報を消せるのは JPEG・PNG・WebP・TIFF・HEIC・AVIF だけです。ファイルの削除はできます")
+    if "blanked" in stats:
+        # HEIF は画像を解けないことが多いので、塗りつぶした置き場の外のバイト（画像のデータ）が元と同じことを確かめる
+        if not _same_outside(data, new, stats["blanked"]):
+            raise RemedyError(
+                "写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）"
+            )
+        if _heif_leftover(new):
+            raise RemedyError(
+                "写真の情報が決まった置き場の外にも入っていて消しきれないため、書き換えません"
+                "（元のファイルは変えていません）。ファイルの削除はできます"
+            )
+    else:
+        # フレームを組み直す WebP と、ページを組み直す TIFF は、全部のフレーム（ページ）の画素を比べる
+        all_frames = is_webp(data) or is_tiff(data)
+        before = _pixel_digest(data, all_frames=all_frames)
+        after = _pixel_digest(new, all_frames=all_frames)
+        # JPEG の連写などの別の画像（MPO）は消すので、JPEG ではフレームの数は比べない。最初のフレームの画素が同じことを確かめる
+        if before[:3] != after[:3] or (not data.startswith(b"\xff\xd8") and before[3] != after[3]):
+            raise RemedyError(
+                "写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）"
+            )
     if _has_gps(new):  # 向きだけの EXIF に置き直すので残らないはずだが、残ったまま「消した」と言わない
         raise RemedyError("撮影場所（GPS）の情報を消しきれなかったため、書き換えません（元のファイルは変えていません）")
     with open(long_path(dst), "wb") as f:
@@ -645,10 +766,14 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
         )
     if _has_gps(data):
         notes.append("撮影場所（GPS）の情報も消しました")
-    if orientation != 1:
+    if orientation != 1 and stats.get("orientation_kept", True):
         notes.append("写真の向きの情報だけは残しました（消すと横倒しで表示されるため）")
     if stats.get("sub_images"):
         notes.append("縮小版などの別の画像も取り除きました（そこにも写真が写っているため）")
+    if stats.get("blanked"):
+        notes.append(
+            "HEIC・AVIF は、写真の情報の中身だけを空にしました（画像のデータとファイルの大きさは元のままです）"
+        )
     if stats.get("geo"):
         notes.append("地図の位置合わせの情報（GeoTIFF）も消しました（地図のソフトでは位置が合わなくなります）")
     return {"meta_blocks": stats["meta_blocks"], "bytes_removed": len(data) - len(new), "notes": notes}

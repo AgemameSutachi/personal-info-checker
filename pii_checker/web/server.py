@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, folderacl, jobdiff, reportflags
 from ..detectors import PII_TYPES
-from ..models import STATUS_LABELS, TEXT_HINT_MID, Confidence, PasswordBook, ScanOptions, Status
+from ..models import GPS_NOTE_MARK, STATUS_LABELS, TEXT_HINT_MID, Confidence, PasswordBook, ScanOptions, Status
 from ..runner import DEFAULT_TIMEOUT, RunnerRegistry
 from ..remediate import ARCHIVE_DELETE_LABEL, METHOD_LABELS, RemedyService
 from ..remedy_write import RemedyError
@@ -740,7 +740,17 @@ def create_app(
         rows = store.query(f"SELECT {FILE_COLUMNS} FROM files WHERE job_id=? AND top_path=?", (job_id, top_path))
         if not rows:
             raise HTTPException(404, "そのファイルは見つかりません")
-        return _file_view(rows[0], _type_counts(job_id, [top_path]).get(top_path, {}))
+        view = _file_view(rows[0], _type_counts(job_id, [top_path]).get(top_path, {}))
+        # 撮影場所（GPS）が記録された写真か（検出が無くても「対処する」から写真の情報を消せるようにする）。
+        # 撮影場所の補足は WebP・TIFF などにも付くが、情報を消せるのは JPEG・PNG だけなので、拡張子で入口を絞る
+        # （中身が違うときは、対処の分析が「写真の情報を消す」を出さず、画面がその旨を出す）
+        view["gps_photo"] = top_path.lower().endswith(GPS_STRIP_EXTS) and bool(
+            store.query(
+                "SELECT 1 FROM items WHERE job_id=? AND top_path=? AND path=? AND notes LIKE ? LIMIT 1",
+                (job_id, top_path, top_path, f"%{GPS_NOTE_MARK}%"),
+            )
+        )
+        return view
 
     @app.get("/api/jobs/{job_id}/all_items")
     def all_items(job_id: str, offset: int = 0, limit: int = 100, q: str = ""):
@@ -922,6 +932,9 @@ def create_app(
 
     return app
 
+
+# 撮影場所（GPS）だけの写真に「対処する」を出す拡張子（写真の情報を消せる JPEG・PNG）
+GPS_STRIP_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png")
 
 FILE_COLUMNS = (
     "top_path, state, worst_status, risk, n_findings, size, mtime, elapsed, reused_from, reuse_kind, flags, people_n,"

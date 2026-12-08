@@ -34,7 +34,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import replace
 
 from .archive_write import zip_target_for
-from .models import PasswordBook, ScanOptions, Status
+from .models import GPS_NOTE_MARK, PasswordBook, ScanOptions, Status
 from .procguard import plan_workers, worker_init
 from .remedy_write import (
     DUMMY_MODES,
@@ -822,7 +822,19 @@ def collect_task(args: dict) -> dict:
         "db_schema": db_schema,
         "password_opened": password_opened,
         "structure_problem": structure_problem,
+        # 撮影場所（GPS）が記録された写真か。検出には数えないが、検出が無くても「写真の情報を消す」の対象にする
+        "gps": photo_has_gps(top),
     }
+
+
+def photo_has_gps(item) -> bool:
+    """対処で情報を消せる写真（JPEG・PNG）で、撮影場所（GPS）の補足が付いているか。"""
+    return item.pos_layout == "photo" and any(GPS_NOTE_MARK in n for n in item.notes)
+
+
+def gps_strip(method: str, info: dict) -> bool:
+    """検出が無くても、撮影場所（GPS）を消すために「写真の情報を消す」を通してよいか（info は分析の結果）。"""
+    return method == "strip_photo_meta" and bool(info.get("gps"))
 
 
 def _rank_filter(ranks) -> set[int] | None:
@@ -954,7 +966,7 @@ def prepare_plain(args: dict) -> dict:
             "下見のあとにファイルが変わりました。もう一度、下見からやり直してください（何も変えていません）"
         )
     sel = select_from_args(got["positions"], args)
-    if not sel.detections:
+    if not sel.detections and not gps_strip(method, got):
         raise RemedyError("選んだ種類・確度の検出が、ファイルに見つかりませんでした（何も変えていません）")
     maker = DummyMaker(args.get("dummy_mode") or "same") if method == "dummy" else None
     # 位置を集めた時点の元のファイルのハッシュ（検査用の写しのもの）を基準にする。ここで取り直すと、集めたあとに
@@ -1045,7 +1057,7 @@ def prepare_inner(args: dict) -> dict:
             if problem:
                 raise RemedyError(problem)
             sel = select_from_args(got["positions"], args)
-            if not sel.detections:
+            if not sel.detections and not gps_strip(method, got):
                 raise RemedyError("選んだ種類・確度の検出が、ファイルに見つかりませんでした（何も変えていません）")
             maker = DummyMaker(args.get("dummy_mode") or "same") if method == "dummy" else None
             new_leaf = os.path.join(env.new_dir(), res.leaf_name)
@@ -1512,6 +1524,7 @@ class RemedyService:
                 "recycle_bin": has_recycle_bin(a.top_path),
                 "db_schema": got.get("db_schema") or {},
                 "password_opened": bool(got.get("password_opened")),
+                "gps": bool(got.get("gps")),
             }
             if inner:
                 # entry_count＝書庫全体を削除するとき一緒に無くなる中のファイル（検査で見つけた項目）の数
@@ -1588,7 +1601,11 @@ class RemedyService:
             "dummy_mode": mode if method == "dummy" else None,
             "convert_zip": convert,
         }
-        if method not in ("delete_file", "remove_entry") and not select_from_args(a.positions, out).detections:
+        if (
+            method not in ("delete_file", "remove_entry")
+            and not gps_strip(method, a.info)  # 撮影場所だけの写真も、情報を消せる
+            and not select_from_args(a.positions, out).detections
+        ):
             others = a.info.get("other_findings") or 0
             if others:
                 raise RemedyError(
@@ -1661,9 +1678,12 @@ class RemedyService:
                 break
         changes: dict = {"detections": sel.detections}
         if layout == "photo":
-            out["summary"] = (
-                f"写真の情報（EXIF・XMP など）を消します（検出 {sel.detections:,} 件を含む。画像の画素は変えません）"
-            )
+            gps = "撮影場所（GPS）" if a.info.get("gps") else ""
+            if sel.detections:
+                inside = f"検出 {sel.detections:,} 件{'と' + gps if gps else ''}を含む"
+            else:
+                inside = f"{gps}を含む"
+            out["summary"] = f"写真の情報（EXIF・XMP など）を消します（{inside}。画像の画素は変えません）"
             out["sample_rows"] = sample
             out["sample_label"] = "検出のある情報"
             out["warnings"].append(

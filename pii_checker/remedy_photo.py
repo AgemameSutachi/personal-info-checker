@@ -23,6 +23,7 @@ from .remedy_write import RemedyError, Selection
 
 MAX_PHOTO_BYTES = 512 * 1024 * 1024  # 読み込む写真の大きさの上限（丸ごとメモリに載せるため）
 ORIENTATION_TAG = 0x0112
+GPS_IFD = 0x8825  # EXIF の撮影場所（GPS）の段
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 # 残す PNG の塊（画像そのもの・色・透明・画素の大きさ・APNG の動き）。これ以外（文字・EXIF・時刻・知らない塊）は消す
 PNG_KEEP = {
@@ -237,14 +238,27 @@ def _orientation(data: bytes) -> int:
     return value if isinstance(value, int) and 1 <= value <= 8 else 1
 
 
+def _has_gps(data: bytes) -> bool:
+    """EXIF に撮影場所（GPS）の段があるか。読めなければ False（画素の確かめで開けているので、読めないのは EXIF が無いとき）。"""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            return bool(im.getexif().get_ifd(GPS_IFD))
+    except Exception:  # noqa: BLE001  壊れた EXIF の読み違いで止めない
+        return False
+
+
 def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
-    """写真の情報を取り除いた新しいファイルを dst に書く（元の src には書かない）。画素が元と同じことを確かめる。"""
+    """写真の情報を取り除いた新しいファイルを dst に書く（元の src には書かない）。画素が元と同じことを確かめる。
+
+    情報は塊ごとまとめて消すので sel（検出の位置）は使わない。検出が無く撮影場所（GPS）だけがある写真も対象になるため、
+    対象にしてよいか（検出があるか・GPS があるか）は呼び出し側（remediate.prepare_plain）が確かめる。
+    """
     from .engine import long_path
 
     if method != "strip_photo_meta":
         raise RemedyError("この形式では選べない方法です")
-    if not sel.detections:
-        raise RemedyError("対象の位置がありません")
     size = os.path.getsize(long_path(src))
     if size > MAX_PHOTO_BYTES:
         raise RemedyError(
@@ -266,6 +280,8 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
     # JPEG の連写などの別の画像（MPO）は消すので、フレームの数は比べない。最初のフレームの画素が同じことを確かめる
     if before[:3] != after[:3] or (data.startswith(PNG_SIG) and before[3] != after[3]):
         raise RemedyError("写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）")
+    if _has_gps(new):  # 向きだけの EXIF に置き直すので残らないはずだが、残ったまま「消した」と言わない
+        raise RemedyError("撮影場所（GPS）の情報を消しきれなかったため、書き換えません（元のファイルは変えていません）")
     with open(long_path(dst), "wb") as f:
         f.write(new)
         f.flush()
@@ -275,6 +291,8 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
         notes.append(
             f"画像の終わりの後ろに付いていた{others}（{max(1, stats['trailer_bytes'] // 1024):,} KB）も取り除きました"
         )
+    if _has_gps(data):
+        notes.append("撮影場所（GPS）の情報も消しました")
     if orientation != 1:
         notes.append("写真の向きの情報だけは残しました（消すと横倒しで表示されるため）")
     return {"meta_blocks": stats["meta_blocks"], "bytes_removed": len(data) - len(new), "notes": notes}

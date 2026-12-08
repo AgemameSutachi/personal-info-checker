@@ -299,6 +299,96 @@ def test_run_strip_photo_meta(tmp_path, trash, kind):
     assert not dict(item.finding_counts) and not any("GPS" in n or "位置" in n for n in item.notes), item.notes
 
 
+def gps_only_photo(kind: str, gps: bool = True) -> bytes:
+    """個人情報の検出は無く、撮影場所（GPS）と撮影日時だけを持つ写真。"""
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x9003] = "2026:12:08 10:00:00"
+    if gps:
+        g = exif.get_ifd(0x8825)
+        g[1], g[2], g[3], g[4] = "N", (35.0, 40.0, 50.0), "E", (139.0, 46.0, 1.0)
+    buf = io.BytesIO()
+    _pattern().save(buf, "PNG" if kind == "png" else "JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["jpeg", "png"])
+def test_run_strip_photo_meta_gps_only(tmp_path, trash, kind):
+    """個人情報の検出が無くても、撮影場所（GPS）のある写真は「写真の情報を消す」で消せる。"""
+    p = tmp_path / "src" / ("photo.png" if kind == "png" else "photo.jpg")
+    p.parent.mkdir()
+    data = gps_only_photo(kind)
+    p.write_bytes(data)
+    svc, _store, job = make_service(tmp_path, [p], ocr=False)
+    a = analyze(svc, job, p)
+    assert a.info["gps"] and not a.positions
+    assert a.info["methods"]["strip_photo_meta"]["available"], a.info["methods"]
+    pv = svc.preview(job, str(p), {"method": "strip_photo_meta"})
+    assert pv["can_run"] and "撮影場所（GPS）を含む" in pv["summary"] and "検出" not in pv["summary"], pv["summary"]
+    res = run(svc, job, p, method="strip_photo_meta")
+    assert res["state"] == "done", res
+    assert "撮影場所（GPS）の情報も消しました" in str(res), res  # 消えたことを結果で知らせる
+    new = p.read_bytes()
+    assert pixels(new) == pixels(data)
+    with Image.open(io.BytesIO(new)) as im:
+        assert not im.getexif().get_ifd(0x8825)
+    assert len(trash.files()) == 1 and trash.files()[0].read_bytes() == data
+    item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path), ocr=False)).items[0]
+    assert not any("GPS" in n for n in item.notes), item.notes
+
+
+def test_gps_only_photo_in_zip(tmp_path, trash):
+    """zip の中の、検出の無い撮影場所だけの写真も、下見から実行まで通る（下見は通るのに実行で断る、にしない）。"""
+    arc = tmp_path / "src" / "photos.zip"
+    arc.parent.mkdir()
+    data = gps_only_photo("jpeg")
+    with zipfile.ZipFile(arc, "w") as z:
+        z.writestr("a/photo.jpg", data)
+    svc, store, job = make_archive_service(tmp_path, arc)
+    item = find_item(store, job, arc, "a/photo.jpg")
+    res, _pv = run_inner(svc, job, arc, item, method="strip_photo_meta")
+    assert res["state"] == "done", res
+    with zipfile.ZipFile(arc) as z:
+        new = z.read("a/photo.jpg")
+    assert pixels(new) == pixels(data)
+    with Image.open(io.BytesIO(new)) as im:
+        assert not im.getexif().get_ifd(0x8825)
+
+
+def test_photo_with_gps_and_findings_summary(tmp_path):
+    """検出と撮影場所の両方がある写真は、下見の説明に両方を出す。"""
+    p = tmp_path / "src" / "photo.jpg"
+    p.parent.mkdir()
+    p.write_bytes(photo_jpeg())
+    svc, _store, job = make_service(tmp_path, [p], ocr=False)
+    analyze(svc, job, p)
+    pv = svc.preview(job, str(p), {"method": "strip_photo_meta"})
+    assert "件と撮影場所（GPS）を含む" in pv["summary"], pv["summary"]
+
+
+def test_photo_without_gps_or_findings_is_refused(tmp_path):
+    """検出も撮影場所も無い写真は、これまでどおり対象にしない（消すものが無い）。"""
+    p = tmp_path / "src" / "photo.jpg"
+    p.parent.mkdir()
+    p.write_bytes(gps_only_photo("jpeg", gps=False))
+    svc, _store, job = make_service(tmp_path, [p], ocr=False)
+    a = analyze(svc, job, p)
+    assert not a.info["gps"]
+    with pytest.raises(RemedyError, match="検出がありません"):
+        svc.preview(job, str(p), {"method": "strip_photo_meta"})
+
+
+def test_rewrite_refuses_when_gps_remains(tmp_path, monkeypatch):
+    """消したはずの写真に撮影場所が残っていれば、新しいファイルを書かずに断る。"""
+    src = tmp_path / "a.jpg"
+    data = gps_only_photo("jpeg")
+    src.write_bytes(data)
+    dst = tmp_path / "b.jpg"
+    monkeypatch.setattr(remedy_photo, "strip_jpeg", lambda d, o=1: (d, {"meta_blocks": 0, "trailer_bytes": 0}))
+    with pytest.raises(RemedyError, match="撮影場所"):
+        remedy_photo.rewrite_photo_file(str(src), str(dst), "strip_photo_meta", select_positions({}))
+    assert not dst.exists()
+
+
 def test_other_methods_are_not_offered_for_photo(tmp_path):
     p = tmp_path / "src" / "photo.jpg"
     p.parent.mkdir()

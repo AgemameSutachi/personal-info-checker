@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 
 from .engine import Blob
@@ -47,6 +48,7 @@ KIND_LABELS = {
     "executable": "実行ファイル",
     "font": "フォント",
     "eml": "メール（eml/mht）",
+    "mbox": "メールの束（mbox）",
     "html": "HTML",
     "xml": "XML",
     "text": "テキスト",
@@ -523,6 +525,8 @@ def _text_kind(blob: Blob, head: bytes, ext: str) -> str | None:
     """メール・HTML・XML・テキストのどれか。どれでもなければ None。"""
     stripped = head.lstrip(b"\xef\xbb\xbf").lstrip()
     lower = stripped[:512].lower()
+    if _looks_like_mbox(stripped) or (ext in (".mbox", ".mbx") and _looks_like_mail(stripped)):  # 区切りの無い .mbox も
+        return "mbox"
     if ext in (".eml", ".mht", ".mhtml", ".nws") or _looks_like_mail(stripped):
         return "eml"
     if ext in (".htm", ".html", ".xhtml") or lower.startswith(b"<!doctype html") or lower.startswith(b"<html"):
@@ -533,6 +537,20 @@ def _text_kind(blob: Blob, head: bytes, ext: str) -> str | None:
     if _looks_like_text(head):
         return "text"
     return None
+
+
+def _looks_like_mbox(head: bytes) -> bool:
+    """先頭が mbox の区切りの行（「From 送り主 日時 年」）で、次の行がメールの見出しの形なら mbox。
+
+    Gmail の書き出しは X-GM-THRID・Received・ARC-Seal などの長い見出しが先に続き、From:・Subject: は
+    先頭 2KB より後ろに来るので、`_looks_like_mail` の数え方では見分けられない。区切りの行は時刻と年まで
+    求めるので、次の行の形だけで足りる。
+    """
+    from .formats.misc import RE_MBOX_FROM
+
+    first, _, rest = head.partition(b"\n")
+    second = rest.split(b"\n", 1)[0]
+    return bool(RE_MBOX_FROM.match(first + b"\n")) and re.match(rb"[A-Za-z0-9-]+:[ \t]", second) is not None
 
 
 def _looks_like_mail(head: bytes) -> bool:
@@ -627,6 +645,7 @@ def handler_for(kind: str):
         "executable": misc.handle_out_of_scope,
         "font": misc.handle_out_of_scope,
         "eml": misc.handle_eml,
+        "mbox": misc.handle_mbox,
         "html": misc.handle_markup,
         "xml": misc.handle_markup,
         "text": misc.handle_text,

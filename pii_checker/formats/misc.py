@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email
+import email.errors
 import email.policy
 import html
 import io
@@ -653,11 +654,103 @@ def handle_rtf(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
 
 
 def handle_eml(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:
-    msg = email.message_from_bytes(blob.read_all(), policy=email.policy.default)
+    data = blob.read_all()
     item.method = "メールのヘッダー・本文・添付"
-    for key in ("From", "To", "Cc", "Bcc", "Reply-To", "Subject", "Sender"):
-        for v in msg.get_all(key, []) or []:
-            col.add_text(str(v), f"ヘッダー {key}", method="ヘッダー")
+    try:
+        _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.default), blob.display, col, depth)
+    except _MAIL_PARSE_ERRORS:
+        # 壊れた見出しで新しい解析が落ちたら、見出しを細かく解かない旧い読み方で読み直す（それでも落ちれば理由にする）
+        _scan_mail(ctx, email.message_from_bytes(data, policy=email.policy.compat32), blob.display, col, depth)
+
+
+# 値を検査しない見出し（配送・署名・作りの機械の値。数が多く、乱れた文字列が番号の誤検出の元になる）
+_MAIL_HEADER_SKIP = (
+    "received",
+    "x-received",
+    "dkim-",
+    "arc-",
+    "authentication-results",
+    "received-spf",
+    "x-google-",
+    "x-gm-",
+    "x-gmail-",
+    "message-id",
+    "references",
+    "in-reply-to",
+    "content-",
+    "mime-version",
+    "date",
+    "x-mozilla-",
+    "thread-",
+    "x-ms-",
+    "x-microsoft-",
+    "x-forefront-",
+    "x-exchange-",
+    "list-",
+    "x-spam",
+    "x-virus",
+    "x-mailer",
+    "user-agent",
+    "x-uidl",
+    "x-account-key",
+    "x-csa-",  # 送信者の業界団体の苦情の窓口（どのメールにも同じアドレス）
+)
+# メールの解析が壊れた見出し・部品で出す例外（中断・時間切れなどの検査の仕組みの例外は通す）
+_MAIL_PARSE_ERRORS = (
+    IndexError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    LookupError,
+    AssertionError,
+    RecursionError,  # 深く入れ子にした multipart
+    email.errors.MessageError,
+)
+_MAIL_HEADER_FIRST = ("From", "To", "Cc", "Bcc", "Reply-To", "Subject", "Sender")
+
+
+def _mail_header_names(msg) -> list[str]:
+    """値を検査する見出しの名前（送り主・宛先・件名を先に、残りは機械の値の見出しを除いたすべて）。
+
+    宛先は Delivered-To・X-Original-To・Return-Path・Resent-To などにも残り、mbox では
+    名前の欄（Name: 等）を見出しとして書いたメモもありうるので、決まった7つだけには絞らない。
+    """
+    names = list(_MAIL_HEADER_FIRST)
+    seen = {n.lower() for n in names}
+    for key in msg.keys():
+        low = key.lower()
+        if low in seen or low.startswith(_MAIL_HEADER_SKIP):
+            continue
+        seen.add(low)
+        names.append(key)
+    return names
+
+
+def _header_text(value) -> str:
+    """見出しの値を文字にする（compat32 で読んだときの「=?ISO-2022-JP?B?…?=」も戻す）。"""
+    import email.header
+
+    text = str(value)
+    if "=?" not in text:
+        return text
+    try:
+        return str(email.header.make_header(email.header.decode_header(text)))
+    except Exception:  # 戻せない符号化は、そのままの文字で検査する
+        return text
+
+
+def _scan_mail(ctx: ScanContext, msg, display: str, col: Collector, depth: int, label: str = "") -> None:
+    """1通のメールのヘッダー・本文・添付を検査する。
+
+    label はメールの束の中の場所（「3通目（2026-12-09 10:00）」など）。1通だけのファイルなら空。
+    """
+    where = f"{label}の" if label else ""
+    inner = f"{display}!{label}/" if label else f"{display}!"
+    # 見出しは先に全部を文字にしてから足す（途中の見出しで解析が落ちて読み直すとき、前の見出しを二重に数えない）
+    headers = [(key, _header_text(v)) for key in _mail_header_names(msg) for v in msg.get_all(key, []) or []]
+    for key, text in headers:
+        col.add_text(text, f"{where}ヘッダー {key}", method="ヘッダー")
     n_att = 0
     for part in msg.walk():
         if part.is_multipart():
@@ -672,7 +765,7 @@ def handle_eml(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
 
             ctx.items.append(
                 _IR(
-                    path=f"{blob.display}!{filename or ctype}",
+                    path=f"{inner}{filename or ctype}",
                     kind="メールの部品",
                     status=_St.UNCHECKABLE,
                     reason=(
@@ -686,13 +779,13 @@ def handle_eml(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
             continue
         if disp == "attachment" or filename or not ctype.startswith("text/"):
             if ctype == "message/rfc822":
-                inner = part.get_payload()
-                payload = inner[0].as_bytes() if isinstance(inner, list) and inner else payload
+                sub = part.get_payload()
+                payload = sub[0].as_bytes() if isinstance(sub, list) and sub else payload
             if not payload:
                 continue
             n_att += 1
             name = filename or f"添付{n_att}"
-            ctx.scan_nested(f"{blob.display}!{name}", data=payload, depth=depth + 1, name_hint=name)
+            ctx.scan_nested(f"{inner}{name}", data=payload, depth=depth + 1, name_hint=name)
             continue
         charset = part.get_content_charset() or "utf-8"
         try:
@@ -701,7 +794,165 @@ def handle_eml(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, d
             text, _ = decode_text(payload)
         if ctype == "text/html":
             text = markup_to_text(text)
-        col.add_lines(text, location_prefix="本文 ", method="本文")
+        col.add_lines(text, location_prefix=f"{where}本文 ", method="本文")
+
+
+# mbox の区切りの行（「From 送り主 曜日 月 日 時刻 [時差] 年」。Thunderbird は送り主を「-」と書き、
+# Google のデータの書き出しは年の前に「+0000」を書く）。本文の「From 」で分けないよう、時刻と年まで求める
+RE_MBOX_FROM = re.compile(
+    rb"From \S+ +(?:"
+    rb"[A-Za-z]{3},? +[A-Za-z]{3} +\d{1,2} +\d{1,2}:\d\d(?::\d\d)? +(?:\S+ +)?\d{4}"  # Mon Dec  9 10:00:00 2026
+    rb"|[A-Za-z]{3}, +\d{1,2} +[A-Za-z]{3} +\d{4} +\d{1,2}:\d\d(?::\d\d)?(?: +(?:[+-]\d{4}|[A-Z]{1,5}))?"  # Mon, 9 Dec 2026 10:00:00 +0900
+    rb")(?: +remote from \S+)?\s*$"
+)
+# 1通がこれを超えたら読み流す（数 GB の置き場でも1通ずつメモリに載せるため）
+MBOX_MESSAGE_MAX = 256 * 1024 * 1024
+_MBOX_LINE_MAX = 4 * 1024 * 1024  # 1回に読む行の長さ（改行の無い巨大な行は分けて読む）
+
+
+def _mail_when(msg) -> str:
+    """メールの日時（Date の見出し）を、メールのソフトで探すための手がかりとして返す。
+
+    件名・送り主は個人情報を含みうるので、場所の文字には使わない（値を持たないレポートへ漏らさない）。
+    """
+    import email.utils
+
+    try:
+        value = msg.get("Date")
+        if not value:
+            return ""
+        t = email.utils.parsedate_to_datetime(str(value))
+        if t.tzinfo is not None:
+            t = t.astimezone()
+        return t.strftime("%Y-%m-%d %H:%M")
+    except Exception:  # 壊れた Date の見出しは、日時の無い場所にするだけ
+        return ""
+
+
+def _mail_label(number: int, head: bytes) -> str:
+    """mbox の中の場所（「3通目（2026-12-09 10:00）」）。head はメールの頭（見出しを含む部分）。"""
+    import email.parser
+
+    try:
+        when = _mail_when(email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(head))
+    except Exception:
+        when = ""
+    return f"{number}通目（{when}）" if when else f"{number}通目"
+
+
+def handle_mbox(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:
+    """mbox（Thunderbird のメールの置き場・データの書き出しのメールの束）を1通ずつ検査する。
+
+    eml として丸ごと解くと1通目しか読めない（1通目に添付があれば2通目から後ろは捨てられる）ので、
+    「From 」の区切りの行（時刻と年まで合うもの）で分けながら少しずつ読む。本文の「>From 」は「From 」に戻す。
+    1通だけのファイルは、eml と同じ場所の見せ方にする（「1通目の」を付けない）。
+    見出しの壊れた1通・大きすぎる1通は、その1通だけを理由に書いて残りのメールを続ける。
+    """
+    n = 0
+    skipped: list[str] = []  # 大きすぎて読み流したメールの場所
+    broken: list[str] = []  # 解けなかったメールの場所（文字として読める部分だけ検査した）
+    first: bytes | None = None  # 1通目は、2通目が来るか読み終えるまで持つ（1通だけかが分からないため）
+
+    def scan(data: bytes, number: int, multi: bool) -> None:
+        label = _mail_label(number, data[:65536]) if multi else ""
+        try:
+            msg = email.message_from_bytes(data, policy=email.policy.default)
+            _scan_mail(ctx, msg, blob.display, col, depth, label)
+            return
+        except _MAIL_PARSE_ERRORS:
+            pass
+        try:
+            # 見出しの壊れた1通（新しい見出しの解析が IndexError などで落ちる）は、見出しを細かく解かない
+            # 旧い読み方で読み直す（添付も開ける）。途中までの検出と重なっても、同じ場所の同じ値になる
+            _scan_mail(
+                ctx, email.message_from_bytes(data, policy=email.policy.compat32), blob.display, col, depth, label
+            )
+            return
+        except _MAIL_PARSE_ERRORS:
+            if not multi:
+                raise  # 1通だけなら eml と同じく、ファイルの理由にする
+            # それでも解けない1通は、文字として読める部分を拾って続ける
+            broken.append(label)
+            text, _ = decode_text(data)
+            col.add_lines(text, location_prefix=f"{label}の生の文 ", method="本文")
+
+    def finish(lines: list[bytes]) -> None:
+        nonlocal n, first
+        n += 1
+        data = b"".join(lines)
+        if n == 1:
+            first = data
+            return
+        if first is not None:
+            scan(first, 1, True)
+            first = None
+        scan(data, n, True)
+
+    lines: list[bytes] = []
+    size = 0
+    dropping = False
+    started = False  # 区切りの行より前に中身があったか（先頭に区切りの無いファイル）
+    top = True
+    with blob.open() as f:
+        while True:
+            line = f.readline(_MBOX_LINE_MAX)
+            if not line:
+                break
+            if top:
+                line = line.removeprefix(b"\xef\xbb\xbf")
+                top = False
+            if line.startswith(b"From ") and RE_MBOX_FROM.match(line):
+                if started:
+                    if dropping:
+                        n += 1  # 読み流した1通も数える
+                    else:
+                        finish(lines)
+                lines, size, dropping, started = [], 0, False, True
+                continue
+            if not started and not line.strip():
+                continue  # 最初の区切りの行より前の空の行はメールに数えない
+            started = True
+            if dropping:
+                continue
+            if line.startswith(b">") and line.lstrip(b">").startswith(b"From "):
+                line = line[1:]  # mboxrd の書き方（本文の「From 」を「>From 」にして書く）を戻す
+            size += len(line)
+            if size > MBOX_MESSAGE_MAX:
+                skipped.append(_mail_label(n + 1, b"".join(lines[:2000])))
+                dropping, lines = True, []
+                continue
+            lines.append(line)
+    if started:
+        if dropping:
+            n += 1
+        else:
+            finish(lines)
+    if first is not None:
+        scan(first, 1, n > 1)
+    item.method = f"メールの束（mbox）のヘッダー・本文・添付（{n} 通）"
+    if n > 1:
+        item.notes.append(f"メールの束（mbox）の {n} 通を1通ずつ検査した")
+    reasons = []
+    if skipped:
+        reasons.append(
+            f"1通が {MBOX_MESSAGE_MAX // (1024 * 1024)}MB を超えたメール {len(skipped)} 通"
+            f"（{_few(skipped)}）は読み流した。メールのソフトでそのメールの添付を保存して検査してください"
+        )
+    if broken:
+        reasons.append(
+            f"見出しの壊れたメール {len(broken)} 通（{_few(broken)}）は、メールとして解けず文字として読める部分だけ検査した。"
+            "メールのソフトで開けるなら、そのメールを eml として保存して検査してください"
+        )
+    if reasons:
+        from ..engine import PartialScan
+
+        raise PartialScan("。".join(reasons) + "（ほかのメールは検査した）")
+
+
+def _few(labels: list[str], limit: int = 5) -> str:
+    """場所を5つまで並べ、残りは件数にする。"""
+    shown = "・".join(labels[:limit])
+    return shown + (f" ほか {len(labels) - limit} 通" if len(labels) > limit else "")
 
 
 # 写真に人が書き込む文字の EXIF の項目（番号 → 明細の場所に出す名前）。カメラの機種・日時などの数は読まない

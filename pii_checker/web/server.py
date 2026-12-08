@@ -742,7 +742,7 @@ def create_app(
             raise HTTPException(404, "そのファイルは見つかりません")
         view = _file_view(rows[0], _type_counts(job_id, [top_path]).get(top_path, {}))
         # 撮影場所（GPS）が記録された写真か（検出が無くても「対処する」から写真の情報を消せるようにする）。
-        # 撮影場所の補足は TIFF・HEIC などにも付くが、情報を消せるのは JPEG・PNG・WebP だけなので、拡張子で入口を絞る
+        # 撮影場所の補足は HEIC などにも付くが、情報を消せるのは JPEG・PNG・WebP・TIFF だけなので、拡張子で入口を絞る
         # （中身が違うときは、対処の分析が「写真の情報を消す」を出さず、画面がその旨を出す）
         view["gps_photo"] = top_path.lower().endswith(GPS_STRIP_EXTS) and bool(
             store.query(
@@ -933,8 +933,8 @@ def create_app(
     return app
 
 
-# 撮影場所（GPS）だけの写真に「対処する」を出す拡張子（写真の情報を消せる JPEG・PNG・WebP）
-GPS_STRIP_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp")
+# 撮影場所（GPS）だけの写真に「対処する」を出す拡張子（写真の情報を消せる JPEG・PNG・WebP・TIFF）
+GPS_STRIP_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".tif", ".tiff")
 
 FILE_COLUMNS = (
     "top_path, state, worst_status, risk, n_findings, size, mtime, elapsed, reused_from, reuse_kind, flags, people_n,"

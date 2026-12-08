@@ -779,29 +779,84 @@ _XMP_MAX = 4 * 1024 * 1024  # 読む XMP の塊の大きさの上限（普通は
 # JPEG の Extended XMP の区切りの印と、組み直す GUID の数の上限（_jpeg_extended_xmp）
 _XMP_EXT_SIG = b"http://ns.adobe.com/xmp/extension/\x00"
 _XMP_EXT_MAX_GUIDS = 4
+# XMP の塊を探す文字コード（XMP の決まりが認めるもの。ほとんどは UTF-8）
+_XMP_ENCODINGS = ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 
 
 def _xmp_packets(data: bytes, limit: int = 4):
     """バイト列の中の XMP の塊（<x:xmpmeta …</x:xmpmeta>）を探して、前から最大 limit 個返す。
 
-    JPEG（APP1）・PNG（iTXt）・TIFF（700 番）・HEIC・WebP のどれも、塊は UTF-8 の文字のまま入っているので、
-    入れ物の作りをたどらずに印で探す。UTF-16 で書いた塊（ほとんど見ない）は見つけられない。
+    JPEG（APP1）・PNG（iTXt）・TIFF（700 番）・HEIC・WebP のどれも、塊は文字のまま入っているので、
+    入れ物の作りをたどらずに印で探す。XMP の決まりが認める UTF-16・UTF-32（両方のバイト順）で書いた塊も、
+    その書き方の印で探し、UTF-8 に直して返す（xmp_fields は宣言の無い塊を UTF-8 として読むため）。
+    UTF-16LE の文は1バイトずらすと UTF-16BE の印にも当たる（UTF-32 も同じ）。ずれた読みでは ASCII は同じに
+    読めるが、かな・漢字の並びの直前の ASCII（「>」・「"」など）を食ってしまう。重なって当たった候補は
+    _xmp_candidate_key の順（xpacket の BOM が読めるもの → XML の誤りの少ないもの → 読めない文字の少ないもの）で採る。
     大きすぎる塊は飛ばして、その後ろの塊を探し続ける。
+    UTF-16・UTF-32 の印は 0x00 を含むので、0 の続くデータ（黒の多い非圧縮の画像）では探すのが遅くなる
+    （64MB で約 0.7 秒。UTF-8 だけのときは約 0.02 秒）。
     """
-    out = []
-    pos = 0
-    while len(out) < limit:
-        start = data.find(b"<x:xmpmeta", pos)
-        if start < 0:
-            break
-        end = data.find(b"</x:xmpmeta>", start)
-        if end < 0:
-            break
-        end += len(b"</x:xmpmeta>")
-        if end - start <= _XMP_MAX:
-            out.append(bytes(data[start:end]))
-        pos = end
-    return out
+    candidates = []
+    for order, enc in enumerate(_XMP_ENCODINGS):
+        head, tail = "<x:xmpmeta".encode(enc), "</x:xmpmeta>".encode(enc)
+        count = 0
+        pos = 0
+        while count < limit:
+            start = data.find(head, pos)
+            if start < 0:
+                break
+            end = data.find(tail, start)
+            if end < 0:
+                break
+            end += len(tail)
+            if end - start <= _XMP_MAX:
+                candidates.append((order, enc, start, end))
+                count += 1
+            pos = end
+    keyed = []
+    for i, (order, enc, start, end) in enumerate(candidates):
+        overlapped = any(j != i and not (end <= s or e <= start) for j, (_, _, s, e) in enumerate(candidates))
+        key = _xmp_candidate_key(data, enc, start, end) if overlapped else (0, 0, 0)
+        keyed.append((key, order, enc, start, end))
+    taken = []
+    for key, order, enc, start, end in sorted(keyed):
+        if all(end <= s or e <= start for s, e, _ in taken):
+            raw = bytes(data[start:end])
+            if enc != "utf-8":
+                raw = raw.decode(enc, "replace").encode("utf-8", "replace")
+            taken.append((start, end, raw))
+    taken.sort(key=lambda t: t[0])
+    return [raw for _, _, raw in taken[:limit]]
+
+
+_XMP_LOOKBACK = 512  # xpacket の頭（BOM）を探す、塊の前の範囲（バイト。4 の倍数）
+_XPACKET_BOM = re.compile(r"begin\s*=\s*['\"]\ufeff")  # xpacket の頭の BOM（二重引用符・単引用符のどちらも）
+
+
+def _xmp_candidate_key(data: bytes, enc: str, start: int, end: int) -> tuple[int, int, int]:
+    """重なって当たった XMP の塊の候補の順（小さいほど本物らしい）。
+
+    1. 塊の前の xpacket の頭の BOM（begin="\\ufeff"。ExifTool は単引用符で書く）がその文字コードで読めない
+       （ずれた読みでは別の字に崩れる）。XMP の決まりでは UTF-16・UTF-32 の塊には BOM が要る。BOM の無い包み・
+       包みの無い塊で、値の中の ASCII の字のすぐ後ろに日本語が続く（Mr.山田）ものは、2・3 でも見分けられないことがある
+    2. XML として読んだときの誤りの数（ずれた読みは日本語の直前の「>」「"」を食い、XML が崩れる）
+    3. 読めない文字（_readable_chars の外）の数
+    """
+    unit = len(" ".encode(enc))
+    back = min(start, _XMP_LOOKBACK) // unit * unit
+    before = bytes(data[start - back : start]).decode(enc, "replace")
+    bom = 0 if _XPACKET_BOM.search(before) else 1
+    text = bytes(data[start:end]).decode(enc, "replace")
+    from lxml import etree
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, recover=True)
+    try:
+        etree.fromstring(text.encode("utf-8", "replace"), parser)
+        errors = len(parser.error_log)
+    except (etree.XMLSyntaxError, ValueError):
+        errors = len(text)
+    bad = len(text) - _readable_chars(text.replace("\n", " ").replace("\r", " ").replace("\t", " "))
+    return bom, errors, bad
 
 
 def _jpeg_extended_xmp(data: bytes) -> tuple[bytes, list[bytes]]:

@@ -362,6 +362,67 @@ def test_xmp_packets_skip_oversized_and_dedupe():
     assert misc.xmp_fields(twice) == [("クレジット", "ABC")]
 
 
+def test_utf16_and_utf32_xmp_is_read(tmp_path):
+    """UTF-16・UTF-32（両方のバイト順）で書いた XMP も読む（JPEG の APP1・TIFF の 700 番・HEIC の印探し）。
+    UTF-8 に直して返し、並びはファイルの中の位置の順・上限の数まで。消す対処のあとには残らない。"""
+    from pii_checker import remedy_photo
+
+    text = _xmp_packet().decode("utf-8")
+    inner = _xmp_packet()
+    inner = inner[inner.index(b"<x:xmpmeta") : inner.index(b"</x:xmpmeta>") + len(b"</x:xmpmeta>")]
+    for enc in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        packet = text.encode(enc)
+        assert b"<x:xmpmeta" not in packet  # UTF-8 の印では探せない
+        assert misc._xmp_packets(b"\x01" + packet) == [inner], enc  # 奇数の位置でも探せる
+        jpeg = _jpeg_with_xmp(packet, size=(16, 16))
+        p = tmp_path / f"{enc}.jpg"
+        p.write_bytes(jpeg)
+        item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path))).items[0]
+        found = dict(item.finding_counts)
+        assert found.get("phone") and found.get("email") and found.get("name"), (enc, found)
+        assert "XMP 作成者の連絡先" in {f.location for f in item.findings}, enc
+        stripped, _ = remedy_photo.strip_jpeg(jpeg)
+        assert misc._xmp_packets(stripped) == [], enc
+    packet = text.encode("utf-16-le")
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(buf, "TIFF", tiffinfo={700: packet})
+    (tmp_path / "utf16.tif").write_bytes(buf.getvalue())
+    heic = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 200 + text.encode("utf-16-be") + b"\x00" * 100
+    (tmp_path / "utf16.heic").write_bytes(heic)
+    for name in ("utf16.tif", "utf16.heic"):
+        item = scan_file(str(tmp_path / name), ScanOptions(temp_dir=str(tmp_path), ocr=False)).items[0]
+        assert dict(item.finding_counts).get("phone"), (name, item.finding_counts, item.reason)
+    # 書き方の違う塊が混じっても、ファイルの中の位置の順に上限の数まで返す
+    a = b'<x:xmpmeta xmlns:x="adobe:ns:meta/" a="1"/></x:xmpmeta>'
+    b = '<x:xmpmeta xmlns:x="adobe:ns:meta/" b="2"/></x:xmpmeta>'
+    mixed = b.encode("utf-16-le") + a + b.replace("2", "3").encode("utf-32-be")
+    assert misc._xmp_packets(mixed) == [b.encode("utf-8"), a, b.replace("2", "3").encode("utf-8")]
+    assert misc._xmp_packets(mixed, limit=1) == [b.encode("utf-8")]
+    big = "<x:xmpmeta>" + " " * misc._XMP_MAX + "</x:xmpmeta>"
+    assert misc._xmp_packets(big.encode("utf-16-le")) == []  # 大きすぎる塊は読まない
+
+
+def test_small_big_endian_xmp_is_not_read_shifted():
+    """1バイトずれた読み（BE の文を LE として読む）は、かな・漢字もほとんど読める字になるので、それだけでは見分けられない。
+    xpacket の包みの有る無しどちらでも、名前1つの小さな塊を正しい向きで読む（ずれた読みは名前の直前の「>」を食う）。"""
+    names = ["佐藤花子", "さとう はなこ", "鈴木一郎", "高橋", "ﾔﾏﾀﾞﾀﾛｳ", "Иван Петров"]
+    names += [s + g for s in ("佐藤", "田中", "伊藤", "渡辺", "山本") for g in ("花子", "健太", "美咲", "翔太")]
+    # ASCII の字のすぐ後ろに日本語が続く値は、ずれた読みでも XML が崩れないので、BOM のある包みでだけ見分けられる
+    after_ascii = ["Mr.山田", "No.1 佐藤花子", "a山"]
+    for name in names + after_ascii:
+        bare = (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator><rdf:Seq><rdf:li>'
+            f"{name}</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        wrapped = '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>' + bare + '<?xpacket end="w"?>'
+        exiftool = "<?xpacket begin='﻿' id='W5M0MpCehiHzreSzNTczkc9d'?>\n" + bare + "<?xpacket end='w'?>"
+        for text in (wrapped, exiftool) if name in after_ascii else (bare, wrapped, exiftool):
+            for enc in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+                packets = misc._xmp_packets(b"\x00\x00" + text.encode(enc) + b"\x00\x00")
+                assert [misc.xmp_fields(p) for p in packets] == [[("作成者", name)]], (name, enc, text[:9])
+
+
 def test_gps_photos_are_counted_in_summary(tmp_path):
     """撮影場所のある写真の枚数を集計と判定の文に出す（検出には数えないので、判定は「検出なし」のまま）。"""
     from pii_checker import runner, verdict

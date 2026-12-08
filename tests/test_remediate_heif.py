@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import struct
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,14 @@ def windows_heic() -> bytes:
     """Windows の HEIF の符号器で、作成者・コメント・撮影場所の段（EXIF と XMP）を持つ HEIC を作る。作れなければ試験を飛ばす。
 
     この符号器は緯度・経度の値を EXIF に書かない（2026-12 に確かめた）ので、撮影場所の段は向き（N）だけを持つ。
+    前の試験（Access の部品など）が主のスレッドを STA にしていると WinRT の待ち（get）が断られるので、
+    ocr と同じく別のスレッドで作る。
     """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_windows_heic).result()
+
+
+def _windows_heic() -> bytes:
     try:
         import winrt.windows.foundation as wf
         import winrt.windows.graphics.imaging as wimaging

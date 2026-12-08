@@ -1,4 +1,4 @@
-"""写真（JPEG・PNG）の情報を消す対処（remedy_photo）の試験。
+"""写真（JPEG・PNG・WebP）の情報を消す対処（remedy_photo）の試験。
 
 守ること: EXIF・XMP・IPTC・コメント・PNG の文字の塊・画像の後ろのデータは消え、画素（JPEG の圧縮したデータ・PNG の IDAT）は
 元のまま・向きと色（ICC）は残る・壊れた写真は書き換えずに断る・OCR を切った検査（要目視）でも対処できる・書庫の中の写真もできる。
@@ -85,6 +85,23 @@ def photo_png(size=(96, 64), orientation=None) -> bytes:
     buf = io.BytesIO()
     _pattern(size).save(buf, "PNG", pnginfo=info, exif=_exif(orientation).tobytes())
     return buf.getvalue()
+
+
+def photo_webp(size=(96, 64), orientation=None, **kw) -> bytes:
+    """撮影者・説明（EXIF）・作成者の連絡先（XMP）の入った WebP（kw は PIL の保存の引数・既定は圧縮あり）。"""
+    buf = io.BytesIO()
+    kw.setdefault("quality", 90)
+    _pattern(size).save(buf, "WEBP", exif=_exif(orientation).tobytes(), xmp=_xmp_packet(), **kw)
+    return buf.getvalue()
+
+
+def webp_chunks(data: bytes) -> list[bytes]:
+    out, pos = [], 12
+    while pos < len(data):
+        length = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        out.append(data[pos : pos + 4])
+        pos += 8 + length + (length & 1)
+    return out
 
 
 def pixels(data: bytes) -> tuple:
@@ -225,6 +242,74 @@ def test_strip_png_keeps_idat_and_orientation():
         remedy_photo.strip_png(data[:-12])
 
 
+@pytest.mark.parametrize("kw", [{"quality": 90}, {"lossless": True}])
+def test_strip_webp_keeps_image_and_orientation(kw):
+    """EXIF・XMP の塊と RIFF の後ろのデータを消し、VP8X の旗を下ろす。画素と向きは残る。"""
+    data = photo_webp(orientation=6, **kw) + b"TRAILER" + MAIL.encode()
+    assert {b"EXIF", b"XMP "} <= set(webp_chunks(data[: len(data) - 7 - len(MAIL)]))  # 陽性対照
+    new, stats = remedy_photo.strip_webp(data, orientation=6)
+    assert webp_chunks(new)[-1] == b"EXIF" and b"XMP " not in webp_chunks(new)
+    assert stats == {"meta_blocks": 2, "trailer_bytes": 7 + len(MAIL)}
+    assert new[20] & 0x04 == 0 and new[20] & 0x08  # VP8X の旗: XMP は下ろし、向きだけの EXIF の分は立てる
+    assert int.from_bytes(new[4:8], "little") == len(new) - 8
+    assert_no_needles(new)
+    with Image.open(io.BytesIO(new)) as im:
+        assert dict(im.getexif()) == {0x0112: 6}
+    assert pixels(new) == pixels(data)
+    new1, _ = remedy_photo.strip_webp(data, orientation=1)  # 向きがそのままなら EXIF も置かない
+    assert b"EXIF" not in webp_chunks(new1) and new1[20] & 0x0C == 0
+
+
+def _inject_into_frames(data: bytes, ctype: bytes, payload: bytes) -> bytes:
+    """動きのある WebP の各フレーム（ANMF）の最後に、塊を1つずつ足す（大きさの記録も直す）。"""
+    out, pos = bytearray(data[:12]), 12
+    extra = ctype + len(payload).to_bytes(4, "little") + payload + (b"\x00" if len(payload) & 1 else b"")
+    while pos < len(data):
+        length = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        body = data[pos + 8 : pos + 8 + length]
+        if data[pos : pos + 4] == b"ANMF":
+            body += extra
+        out += data[pos : pos + 4] + len(body).to_bytes(4, "little") + body + (b"\x00" if len(body) & 1 else b"")
+        pos += 8 + length + (length & 1)
+    out[4:8] = (len(out) - 8).to_bytes(4, "little")
+    return bytes(out)
+
+
+def test_strip_webp_animation_and_plain():
+    """動きのある WebP はフレームを残す。情報の無い単純な WebP はバイト列が変わらない。"""
+    frames = [_pattern((20, 20)), _pattern((20, 20)).rotate(90)]
+    buf = io.BytesIO()
+    frames[0].save(buf, "WEBP", save_all=True, append_images=frames[1:], exif=_exif().tobytes(), lossless=True)
+    data = buf.getvalue()
+    new, stats = remedy_photo.strip_webp(data)
+    assert stats["meta_blocks"] == 1 and b"ANMF" in webp_chunks(new)
+    assert_no_needles(new)
+    with Image.open(io.BytesIO(new)) as im:
+        assert im.n_frames == 2
+    # 決まりの上でフレーム（ANMF）の中にも知らない塊を置ける。そこに入った情報も消え、全フレームの画素は同じ
+    inner = _inject_into_frames(new, b"ZZZZ", MAIL.encode())
+    assert MAIL.encode() in inner and pixels(inner) == pixels(new)  # 陽性対照（PIL は開ける）
+    new2, stats2 = remedy_photo.strip_webp(inner)
+    assert MAIL.encode() not in new2 and stats2["meta_blocks"] == 2
+    assert remedy_photo._pixel_digest(new2, all_frames=True) == remedy_photo._pixel_digest(inner, all_frames=True)
+    buf = io.BytesIO()
+    _pattern().save(buf, "WEBP", quality=80)
+    assert remedy_photo.strip_webp(buf.getvalue()) == (buf.getvalue(), {"meta_blocks": 0, "trailer_bytes": 0})
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        b"RIFF\x00\x00\x00\x00WEBX",  # WebP の印でない
+        b"RIFF\xff\x00\x00\x00WEBPVP8 ",  # 大きさの記録がファイルより大きい
+        b"RIFF\x14\x00\x00\x00WEBPVP8 \xff\x00\x00\x00abcd",  # 塊の長さが RIFF を越える
+    ],
+)
+def test_strip_webp_refuses_broken(broken):
+    with pytest.raises(RemedyError, match="WebP"):
+        remedy_photo.strip_webp(broken)
+
+
 def test_rewrite_refuses_when_pixels_would_change(tmp_path, monkeypatch):
     """取り除いた結果の画素が元と違えば、新しいファイルを書かずに断る。"""
     src = tmp_path / "a.jpg"
@@ -237,7 +322,7 @@ def test_rewrite_refuses_when_pixels_would_change(tmp_path, monkeypatch):
         remedy_photo.rewrite_photo_file(str(src), str(dst), "strip_photo_meta", sel)
     assert not dst.exists()
     src.write_bytes(b"GIF89a" + b"\x00" * 20)
-    with pytest.raises(RemedyError, match="JPEG と PNG"):
+    with pytest.raises(RemedyError, match="JPEG・PNG・WebP"):
         remedy_photo.rewrite_photo_file(str(src), str(dst), "strip_photo_meta", sel)
 
 
@@ -263,7 +348,7 @@ def test_collect_positions_for_photo(tmp_path):
 # ---------------------------------------------------------------- 分析 → 下見 → 実行
 
 
-@pytest.mark.parametrize("kind", ["jpeg", "png", "small"])
+@pytest.mark.parametrize("kind", ["jpeg", "png", "webp", "small"])
 def test_run_strip_photo_meta(tmp_path, trash, kind):
     """OCR を切った検査（要目視）でも、小さな画像（検査不要）でも、写真の情報を消せる。画素は元のまま・元はごみ箱へ。"""
     src = tmp_path / "src"
@@ -271,6 +356,9 @@ def test_run_strip_photo_meta(tmp_path, trash, kind):
     if kind == "png":
         data = photo_png(orientation=6)
         p = src / "photo.png"
+    elif kind == "webp":
+        data = photo_webp(orientation=6)
+        p = src / "photo.webp"
     else:
         data = photo_jpeg(size=(24, 24) if kind == "small" else (96, 64), orientation=6)
         p = src / "photo.jpg"
@@ -292,7 +380,7 @@ def test_run_strip_photo_meta(tmp_path, trash, kind):
     with Image.open(io.BytesIO(new)) as im:
         assert dict(im.getexif()) == {0x0112: 6}
     assert res["remaining"]["total"] == 0, res["remaining"]
-    assert res["changed"]["meta_blocks"] >= 3
+    assert res["changed"]["meta_blocks"] >= (2 if kind == "webp" else 3)  # WebP は EXIF・XMP の塊だけ
     assert len(trash.files()) == 1 and trash.files()[0].read_bytes() == data
     # 消したあとの写真は、GPS の補足も出ない
     item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path), ocr=False)).items[0]
@@ -307,14 +395,14 @@ def gps_only_photo(kind: str, gps: bool = True) -> bytes:
         g = exif.get_ifd(0x8825)
         g[1], g[2], g[3], g[4] = "N", (35.0, 40.0, 50.0), "E", (139.0, 46.0, 1.0)
     buf = io.BytesIO()
-    _pattern().save(buf, "PNG" if kind == "png" else "JPEG", exif=exif.tobytes())
+    _pattern().save(buf, {"png": "PNG", "webp": "WEBP"}.get(kind, "JPEG"), exif=exif.tobytes())
     return buf.getvalue()
 
 
-@pytest.mark.parametrize("kind", ["jpeg", "png"])
+@pytest.mark.parametrize("kind", ["jpeg", "png", "webp"])
 def test_run_strip_photo_meta_gps_only(tmp_path, trash, kind):
     """個人情報の検出が無くても、撮影場所（GPS）のある写真は「写真の情報を消す」で消せる。"""
-    p = tmp_path / "src" / ("photo.png" if kind == "png" else "photo.jpg")
+    p = tmp_path / "src" / f"photo.{'jpg' if kind == 'jpeg' else kind}"
     p.parent.mkdir()
     data = gps_only_photo(kind)
     p.write_bytes(data)

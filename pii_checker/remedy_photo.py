@@ -1,14 +1,14 @@
-"""写真（JPEG・PNG）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
+"""写真（JPEG・PNG・WebP）の情報（EXIF・XMP・IPTC・コメント・PNG の文字の塊）を消す対処。画素は書き換えない。
 
 検査では、写真に人が書き込む文字（撮影者・説明・作成者の連絡先・写っている人など）を検出する（formats.misc の scan_exif・scan_xmp）。
-その対処として、ファイルの作りの中の「情報の塊」だけを取り除き、画像のデータ（JPEG の圧縮したデータ・PNG の IDAT）は
-バイト列のまま写す。消えた後に元と同じ画素に戻るかは、両方を PIL で開いて画素を比べて確かめる（違えば書き換えない）。
+その対処として、ファイルの作りの中の「情報の塊」だけを取り除き、画像のデータ（JPEG の圧縮したデータ・PNG の IDAT・
+WebP の VP8／VP8L）はバイト列のまま写す。消えた後に元と同じ画素に戻るかは、両方を PIL で開いて画素を比べて確かめる（違えば書き換えない）。
 
 残すもの: 向き（EXIF の Orientation。向きを失うと横倒しで表示される）・色の情報（ICC・sRGB・ガンマなど）・
-JFIF と Adobe の印（色の変換の決まりで、無くすと色が変わる）・APNG の動きの情報。
+JFIF と Adobe の印（色の変換の決まりで、無くすと色が変わる）・APNG と WebP の動きの情報。
 消すもの: EXIF（GPS・撮影日時・機種・サムネイルを含む）・XMP（拡張 XMP を含む）・IPTC（Photoshop の情報）・コメント・
-そのほかの道具の独自の塊（JPEG の APP3〜APP13・APP15、PNG の tEXt・zTXt・iTXt・eXIf・知らない塊）・画像の終わりの後ろに付いたデータ
-（JPEG の連写・深度・HDR の明るさの別の画像など。そこにも写真の情報が入るため）。
+そのほかの道具の独自の塊（JPEG の APP3〜APP13・APP15、PNG の tEXt・zTXt・iTXt・eXIf・知らない塊、WebP の知らない塊）・
+画像の終わりの後ろに付いたデータ（JPEG の連写・深度・HDR の明るさの別の画像など。そこにも写真の情報が入るため）。
 """
 
 from __future__ import annotations
@@ -48,6 +48,11 @@ PNG_KEEP = {
     b"fcTL",
     b"fdAT",
 }
+# 残す WebP の塊（画像そのもの・透明・色・動き・拡張の見出し）。これ以外（EXIF・XMP・知らない塊）は消す
+WEBP_KEEP = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ICCP", b"ANIM", b"ANMF"}
+WEBP_FRAME_KEEP = {b"ALPH", b"VP8 ", b"VP8L"}  # 動きのフレーム（ANMF）の中で残す塊
+_VP8X_EXIF = 0x08  # VP8X の旗の EXIF・XMP の印（塊を消したら旗も下ろす）
+_VP8X_XMP = 0x04
 # 長さを持たない JPEG の印（TEM・RSTn）
 _JPEG_STANDALONE = {0x01, *range(0xD0, 0xD8)}
 
@@ -209,15 +214,96 @@ def strip_png(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
     return bytes(out), {"meta_blocks": removed, "trailer_bytes": len(data) - pos}
 
 
-def _pixel_digest(data: bytes) -> tuple:
-    """画像を解いて（最初のフレームの）画素の形・大きさ・ハッシュとフレームの数を返す。解けなければ RemedyError。"""
+def is_webp(data: bytes) -> bool:
+    """RIFF の WebP か。"""
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _webp_chunks(data: bytes, pos: int, limit: int):
+    """pos から limit までの RIFF の塊を（種類, 中身の始まり, 中身の長さ, 詰め物を含む終わり）で順に返す。
+
+    奇数の長さの後ろの詰め物は、最後の塊で欠けることがある（終わりは limit で止める）。作りが壊れていれば RemedyError。
+    """
+    while pos < limit:
+        if pos + 8 > limit:
+            raise RemedyError("WebP の塊が途中で切れています（元のファイルは変えていません）")
+        length = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        if pos + 8 + length > limit:
+            raise RemedyError("WebP の塊の長さが正しくありません（元のファイルは変えていません）")
+        end = min(pos + 8 + length + (length & 1), limit)
+        yield bytes(data[pos : pos + 4]), pos + 8, length, end
+        pos = end
+
+
+def _webp_chunk(ctype: bytes, payload: bytes) -> bytes:
+    """種類と中身から RIFF の塊を組む（奇数の長さなら詰め物を足す）。"""
+    return ctype + struct.pack("<I", len(payload)) + payload + (b"\x00" if len(payload) & 1 else b"")
+
+
+def strip_webp(data: bytes, orientation: int = 1) -> tuple[bytes, dict]:
+    """WebP から写真の情報の塊（EXIF・XMP・知らない塊）を取り除いたバイト列と、取り除いた塊の数を返す。
+    画像のデータ（VP8・VP8L・ALPH）はそのまま写し、VP8X の EXIF・XMP の旗を下ろす。動きのフレーム（ANMF）は
+    見出しと画像のデータだけを残して組み直す（決まりの上でフレームの中にも知らない塊を置けるため）。
+
+    向きが 1 以外で VP8X があれば、向きだけの EXIF を最後に置き直す（決まりの上で EXIF は画像のデータの後ろ）。
+    RIFF の大きさの後ろに付いたデータは消す。
+    """
+    if not is_webp(data):
+        raise RemedyError("WebP の始まりの印がありません（元のファイルは変えていません）")
+    riff_end = 8 + int.from_bytes(data[4:8], "little")
+    if riff_end > len(data):
+        raise RemedyError("WebP の大きさの記録が正しくありません（元のファイルは変えていません）")
+    body = bytearray()
+    removed = 0
+    vp8x_at = None
+    for ctype, start, length, _end in _webp_chunks(data, 12, riff_end):
+        payload = data[start : start + length]
+        if ctype == b"ANMF":
+            if length < 16:
+                raise RemedyError("WebP の動きのフレームが短すぎます（元のファイルは変えていません）")
+            frame = bytearray(payload[:16])  # 位置・大きさ・表示の時間・旗
+            for sub, s_start, s_len, _ in _webp_chunks(data, start + 16, start + length):
+                if sub in WEBP_FRAME_KEEP:
+                    frame += _webp_chunk(sub, data[s_start : s_start + s_len])
+                else:
+                    removed += 1
+            payload = bytes(frame)
+        elif ctype not in WEBP_KEEP:
+            removed += 1
+            continue
+        if ctype == b"VP8X":
+            if length < 10:
+                raise RemedyError("WebP の拡張の見出しが短すぎます（元のファイルは変えていません）")
+            vp8x_at = len(body)
+        body += _webp_chunk(ctype, payload)
+    if vp8x_at is not None:
+        flags = body[vp8x_at + 8] & ~(_VP8X_EXIF | _VP8X_XMP)
+        if orientation != 1:
+            tiff = minimal_exif_tiff(orientation)
+            body += _webp_chunk(b"EXIF", tiff)
+            flags |= _VP8X_EXIF
+        body[vp8x_at + 8] = flags
+    out = b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + bytes(body)
+    return out, {"meta_blocks": removed, "trailer_bytes": len(data) - riff_end}
+
+
+def _pixel_digest(data: bytes, all_frames: bool = False) -> tuple:
+    """画像を解いて画素の形・大きさ・ハッシュとフレームの数を返す。解けなければ RemedyError。
+
+    ハッシュは最初のフレームの画素。all_frames なら全部のフレームの画素をつないだもの（フレームを組み直す WebP 用）。
+    """
     from PIL import Image
 
     try:
         with Image.open(io.BytesIO(data)) as im:
             frames = getattr(im, "n_frames", 1)
             im.load()
-            return im.mode, im.size, hashlib.sha256(im.tobytes()).hexdigest(), frames
+            digest = hashlib.sha256(im.tobytes())
+            for i in range(1, frames if all_frames else 1):
+                im.seek(i)
+                im.load()
+                digest.update(im.tobytes())
+            return im.mode, im.size, digest.hexdigest(), frames
     except RemedyError:
         raise
     except Exception as e:  # noqa: BLE001  PIL の失敗は形がさまざま（壊れた画像・大きすぎる画像）
@@ -273,12 +359,15 @@ def rewrite_photo_file(src: str, dst: str, method: str, sel: Selection) -> dict:
     elif data.startswith(PNG_SIG):
         new, stats = strip_png(data, orientation)
         others = "道具が付けたデータ"
+    elif is_webp(data):
+        new, stats = strip_webp(data, orientation)
+        others = "道具が付けたデータ"
     else:
-        raise RemedyError("写真の情報を消せるのは JPEG と PNG だけです。ファイルの削除はできます")
-    before = _pixel_digest(data)
-    after = _pixel_digest(new)
-    # JPEG の連写などの別の画像（MPO）は消すので、フレームの数は比べない。最初のフレームの画素が同じことを確かめる
-    if before[:3] != after[:3] or (data.startswith(PNG_SIG) and before[3] != after[3]):
+        raise RemedyError("写真の情報を消せるのは JPEG・PNG・WebP だけです。ファイルの削除はできます")
+    before = _pixel_digest(data, all_frames=is_webp(data))
+    after = _pixel_digest(new, all_frames=is_webp(data))
+    # JPEG の連写などの別の画像（MPO）は消すので、JPEG ではフレームの数は比べない。最初のフレームの画素が同じことを確かめる
+    if before[:3] != after[:3] or (not data.startswith(b"\xff\xd8") and before[3] != after[3]):
         raise RemedyError("写真の情報を消すと画像が変わってしまうため、書き換えません（元のファイルは変えていません）")
     if _has_gps(new):  # 向きだけの EXIF に置き直すので残らないはずだが、残ったまま「消した」と言わない
         raise RemedyError("撮影場所（GPS）の情報を消しきれなかったため、書き換えません（元のファイルは変えていません）")

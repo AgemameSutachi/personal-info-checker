@@ -1183,9 +1183,31 @@ _XMP_CONTACT_LABELS = {
     "CiUrlWork": "URL",
 }
 _XMP_MAX = 4 * 1024 * 1024  # 読む XMP の塊の大きさの上限（普通は数 KB〜数十 KB）
-# JPEG の Extended XMP の区切りの印と、組み直す GUID の数の上限（_jpeg_extended_xmp）
+# JPEG の Extended XMP の区切りの印と、組み直す GUID の数・全体の長さの合計の上限（_jpeg_extended_xmp）
 _XMP_EXT_SIG = b"http://ns.adobe.com/xmp/extension/\x00"
-_XMP_EXT_MAX_GUIDS = 4
+_XMP_EXT_MAX_GUIDS = 16
+_XMP_EXT_BUDGET = 4 * _XMP_MAX
+_XMP_EXT_MAX_RUNS = 64  # 欠けた塊から読む、続いた部分の数の上限（全部の GUID で）
+# 欠けた塊の読める部分を包む頭。部分の中の項目の接頭辞（宣言は塊の頭にあって欠けることがある）を、決まった名前空間で読む。
+# 宣言は一番外に置き、内側に詰め物の入れ子を重ねる。部分の頭には開きの無い閉じ札（</rdf:li></rdf:Seq>…）が並び、
+# lxml の recover は名前の合わない閉じ札でも開いている要素を1つ閉じるので、詰め物が無いと包みが閉じて後ろを捨てる
+_XMP_FRAGMENT_DEPTH = 64
+_XMP_FRAGMENT_HEAD = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"'
+    b' xmlns:dc="http://purl.org/dc/elements/1.1/"'
+    b' xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"'
+    b' xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"'
+    b' xmlns:exif="http://ns.adobe.com/exif/1.0/"'
+    b' xmlns:tiff="http://ns.adobe.com/tiff/1.0/"'
+    b' xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"'
+    b' xmlns:exifEX="http://cipa.jp/exif/1.0/"'
+    b' xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"'
+    b' xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"'
+    b' xmlns:MPReg="http://ns.microsoft.com/photo/1.2/t/Region#"'
+    b' xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"><rdf:RDF>'
+    + b"<rdf:Description>" * _XMP_FRAGMENT_DEPTH
+)
+_XMP_FRAGMENT_TAIL = b"</rdf:Description>" * _XMP_FRAGMENT_DEPTH + b"</rdf:RDF></x:xmpmeta>"
 # XMP の塊を探す文字コード（XMP の決まりが認めるもの。ほとんどは UTF-8）
 _XMP_ENCODINGS = ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 
@@ -1273,13 +1295,40 @@ def _jpeg_extended_xmp(data: bytes) -> tuple[bytes, list[bytes]]:
     区切りの頭が塊の途中に混じるので、そのまま印で探すと XML が壊れる。区切りを GUID ごとに位置へ並べて組み直し、
     元のバイト列からは区切りを空白で埋めた写しを返す（印で探す側が壊れた塊を拾わないため）。
     返り値は（区切りを埋めたバイト列, 組み直した塊の並び）。JPEG でない・区切りが無いときは（data, []）。
-    全体の長さが _XMP_MAX を超えるもの・GUID が _XMP_EXT_MAX_GUIDS を超えた分は読まない。
-    走査は最初の画像のデータ（SOS）か終わり（EOI）の印で止める（XMP は画像のデータより前に置く決まり）。
+    全体の長さが _XMP_MAX を超えるものは読まない。GUID は _XMP_EXT_MAX_GUIDS 個まで、全体の長さの合計が
+    _XMP_EXT_BUDGET に収まる分だけ読む。
+    区切りの並びは最初の画像のデータ（SOS）か終わり（EOI）の印までたどり、その後ろ（決まりに反して画像のデータの
+    後ろに置いた続き・複数の画像を持つ MPO の2枚目）は区切りの印を探して読む（圧縮したデータの中の 0xFF には
+    0x00 などが続くので、そこで 0xFFE1 に当たるのは区切りの頭だけ。EOI の後ろの任意のデータで誤って当たっても、
+    35 バイトの印と長さが合う所だけを読む）。
+    一部の区切りが欠けた塊は、続いた部分ごとに読む（_xmp_fragments）。
     """
     if not data.startswith(b"\xff\xd8") or _XMP_EXT_SIG not in data:
         return data, []
     parts: dict[bytes, tuple[int, list[tuple[int, bytes]]]] = {}
     spans = []
+    used = 0
+
+    def take(start: int, end: int) -> None:
+        # APP1 の区切り data[start:end] が Extended XMP なら、GUID ごとに中身を集め、埋める範囲に加える
+        nonlocal used
+        seg = data[start + 4 : end]
+        if not seg.startswith(_XMP_EXT_SIG):
+            return
+        body = seg[len(_XMP_EXT_SIG) :]
+        if len(body) > 40:
+            guid = bytes(body[:32])
+            total = int.from_bytes(body[32:36], "big")
+            offset = int.from_bytes(body[36:40], "big")
+            if guid not in parts and (
+                0 < total <= _XMP_MAX and len(parts) < _XMP_EXT_MAX_GUIDS and used + total <= _XMP_EXT_BUDGET
+            ):
+                parts[guid] = (total, [])
+                used += total
+            if guid in parts:
+                parts[guid][1].append((offset, bytes(body[40:])))
+        spans.append((start, end))
+
     pos = 2
     while pos + 4 <= len(data):
         if data[pos] != 0xFF:
@@ -1296,32 +1345,66 @@ def _jpeg_extended_xmp(data: bytes) -> tuple[bytes, list[bytes]]:
         end = pos + 2 + int.from_bytes(data[pos + 2 : pos + 4], "big")
         if end > len(data):
             break
-        seg = data[pos + 4 : end]
-        if marker == 0xE1 and seg.startswith(_XMP_EXT_SIG):
-            body = seg[len(_XMP_EXT_SIG) :]
-            if len(body) > 40:
-                guid = bytes(body[:32])
-                total = int.from_bytes(body[32:36], "big")
-                offset = int.from_bytes(body[36:40], "big")
-                if guid in parts or len(parts) < _XMP_EXT_MAX_GUIDS:
-                    parts.setdefault(guid, (total, []))[1].append((offset, bytes(body[40:])))
-            spans.append((pos, end))
+        if marker == 0xE1:
+            take(pos, end)
         pos = end
+    # たどれた所より後ろは、区切りの印（0xFFE1・長さ・Extended XMP の印）を探して読む
+    sig = len(_XMP_EXT_SIG)
+    at = data.find(_XMP_EXT_SIG, pos)
+    while at >= 0:
+        start, nxt = at - 4, at + 1
+        if start >= pos and data[start : start + 2] == b"\xff\xe1":
+            end = start + 2 + int.from_bytes(data[start + 2 : at], "big")
+            if at + sig <= end <= len(data):
+                take(start, end)
+                nxt = end
+        at = data.find(_XMP_EXT_SIG, nxt)
     if not spans:
         return data, []
     packets = []
+    runs_left = _XMP_EXT_MAX_RUNS
     for total, chunks in parts.values():
-        if total > _XMP_MAX:
-            continue
-        buf = bytearray(b" " * total)
-        for offset, chunk in chunks:
-            if offset + len(chunk) <= total:
-                buf[offset : offset + len(chunk)] = chunk
-        packets.append(bytes(buf))
+        pieces, runs = _xmp_fragments(total, chunks, runs_left)
+        runs_left -= runs
+        packets += pieces
     cleaned = bytearray(data)
     for start, end in spans:
         cleaned[start:end] = b" " * (end - start)
     return bytes(cleaned), packets
+
+
+def _xmp_fragments(total: int, chunks: list[tuple[int, bytes]], runs_left: int) -> tuple[list[bytes], int]:
+    """Extended XMP の1つの GUID の区切りを位置へ並べる。返り値は（塊の並び, 使った部分の数）。
+
+    全体がそろえばその塊を1つ返す。欠けた所があれば、欠けた所を空白で埋めた全体（頭と終わりの印が残っていれば、
+    閉じ札が本物の開き札と対応するので、これがいちばんよく読める）に加えて、続いた部分ごとに _XMP_FRAGMENT_HEAD・
+    _XMP_FRAGMENT_TAIL で包んだものを返す（塊の頭の名前空間の宣言・印が欠けても、項目の要素を読めるように）。
+    部分は UTF-8 として読めないバイト（境目で切れた字など）を捨て、包んで _XMP_MAX に収まる長さまでにする。
+    部分は runs_left 個まで。位置が全体の長さをはみ出す区切りは捨てる。
+    """
+    buf = bytearray(b" " * total)
+    covered = []
+    for offset, chunk in chunks:
+        if chunk and offset + len(chunk) <= total:
+            buf[offset : offset + len(chunk)] = chunk
+            covered.append((offset, offset + len(chunk)))
+    runs: list[list[int]] = []
+    for start, end in sorted(covered):
+        if runs and start <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], end)
+        else:
+            runs.append([start, end])
+    if runs == [[0, total]]:
+        return [bytes(buf)], 0
+    if not runs:
+        return [], 0
+    pieces = [bytes(buf)]
+    room = _XMP_MAX - len(_XMP_FRAGMENT_HEAD) - len(_XMP_FRAGMENT_TAIL)
+    for start, end in runs[: max(runs_left, 0)]:
+        # 先に切ってから読み直す（読み直してから切ると字の途中で切れ、残った半端なバイトで部分全体が読めなくなる）
+        text = bytes(buf[start:end])[:room].decode("utf-8", "ignore").encode("utf-8")
+        pieces.append(_XMP_FRAGMENT_HEAD + text + _XMP_FRAGMENT_TAIL)
+    return pieces, len(pieces) - 1
 
 
 def _xmp_value(el) -> str:

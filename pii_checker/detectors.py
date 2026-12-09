@@ -207,13 +207,17 @@ RE_ADDRESS = re.compile(
 # （Rust 版も同じ式なので、式は変えずに _detect_plain の後段で伸ばす）。漢数字は単位つきのときだけ
 # （「一丁目の三人」を伸ばさない）。単位の無い数は「番」「番地」の直後の3桁までで、年月日・時刻・金額・人数が
 # 続かないものだけ（「号2024年入居」「番2024-04-01」「番地09012345678」「番12:00集合」「番3人」を伸ばさない）。
-# 「番目」「番線」は番地ではない
+# 「番目」「番線」は番地ではない。「2番地の3」「2番地ノ3」の枝番も同じ条件で伸ばす
 _ADDR_UNIT = "(?:丁目|番地|番(?![目線])|号)"
 _ADDR_SEP = H[1:-1].replace("\\", "")  # 番地の区切りのハイフンの仲間（値の終わりから落とす字）
 RE_ADDRESS_TAIL = re.compile(
     rf"{_ADDR_UNIT}?(?:{H}[0-9]{{1,4}}(?![0-9])|[0-9]+{_ADDR_UNIT}|[一二三四五六七八九十〇]+{_ADDR_UNIT}"
-    rf"|(?:(?<=番)|(?<=番地))[0-9]{{1,3}}(?![0-9年月日時分円人:/.]))*"
+    rf"|(?:(?<=番)|(?<=番地)|(?<=番地)[のノ])[0-9]{{1,3}}(?![0-9年月日時分円人:/.]))*"
 )
+# 「四番町」「一番町」「二番丁」は町名なので、ADDR_TAIL の「番」で止まった値（「…四番」）を、町名のすぐ後ろから
+# 始まる番地の終わりまで伸ばす（Rust 版も同じ式で止まるので、_extend_address_tails で両方の経路の後に）。
+# 町名と番地のあいだに本文が挟まるもの（「四番町の会議室で2番目」「四番町5年前の3番」）は伸ばさない
+RE_ADDRESS_BANCHO = re.compile(rf"[町丁]{NUM}(?:丁目|番地|番|号|{H}[0-9]+)(?:{H}?[0-9]+)*")
 RE_ADDRESS_NO_PREF = re.compile(
     rf"(?<![一-龥])[一-龥]{{1,5}}[市区][一-龥ぁ-んァ-ヶー]{{1,10}}(?:[0-9]+{H}[0-9]+(?:{H}[0-9]+)?|{NUM}丁目(?:{NUM}番地?)?(?:{NUM}号)?[0-9\-]*|{NUM}番地)"
 )
@@ -1711,7 +1715,10 @@ def _extend_address_tails(text: str, hits: list[Hit]) -> None:
     for h in hits:
         if h.pii_type != "address" or text[h.start : h.end] != h.value:
             continue
-        end = RE_ADDRESS_TAIL.match(text, h.end).end()
+        # 「…四番」で止まった値は、番町・番丁のすぐ後ろの番地まで伸ばしてから続きを見る
+        m = RE_ADDRESS_BANCHO.match(text, h.end) if h.value.endswith("番") else None
+        end = h.end if m is None else m.end()
+        end = RE_ADDRESS_TAIL.match(text, end).end()
         if end == h.end:
             continue
         if others is None:

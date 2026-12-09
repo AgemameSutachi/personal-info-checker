@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,51 @@ def test_address_tail_stops_at_non_address(text, value):
 def test_aza_shape_is_not_extended_into_address(text):
     # 「字＋数」の誤った形は伸ばす前の値で落とす（伸ばした「1番」で番地ありと読まない）
     assert "address" not in found(text)
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # 「四番町」「一番町」は町名。住所の式の「番」で止まり「…四番」で切れて、番地がまるごと値の外だった
+        ("住所: 東京都千代田区四番町5番地9", "東京都千代田区四番町5番地9"),
+        ("住所: 東京都千代田区六番町1-2 山田様", "東京都千代田区六番町1-2"),
+        ("宮城県仙台市青葉区一番町1丁目2番3号", "宮城県仙台市青葉区一番町1丁目2番3号"),
+        ("宮城県仙台市青葉区一番町一丁目2番3号", "宮城県仙台市青葉区一番町一丁目2番3号"),
+        ("愛媛県松山市二番町3丁目4番5号", "愛媛県松山市二番町3丁目4番5号"),
+        ("東京都港区麻布十番1-2-3", "東京都港区麻布十番1-2-3"),
+        ("宮城県仙台市青葉区北二番丁1-2-3", "宮城県仙台市青葉区北二番丁1-2-3"),
+        # 番町のすぐ後ろが番地でなければ前と同じ（町名と番地のあいだの本文や、後ろの別の住所を呑まない）
+        ("東京都千代田区四番町の会議室", "東京都千代田区四番"),
+        ("東京都千代田区四番町の会議室で2番目に発表", "東京都千代田区四番"),
+        ("東京都千代田区四番町5年前の3番", "東京都千代田区四番"),
+        ("東京都千代田区一番町内会の3丁目支部", "東京都千代田区一番"),
+        # 番町のすぐ後ろの電話は別の1件（値は町名まで）
+        ("東京都千代田区四番町03-1234-5678", "東京都千代田区四番町"),
+        # 「番地の3」「番地ノ3」の枝番
+        ("東京都千代田区九段南1丁目2番地の3", "東京都千代田区九段南1丁目2番地の3"),
+        ("東京都千代田区九段南1丁目2番地ノ3 山田様", "東京都千代田区九段南1丁目2番地ノ3"),
+        ("東京都千代田区九段南1丁目2番地の3人", "東京都千代田区九段南1丁目2番地"),
+        ("東京都千代田区九段南1丁目2番地の2024年", "東京都千代田区九段南1丁目2番地"),
+    ],
+)
+def test_address_value_past_bancho_town(text, value):
+    assert found(text)["address"][1] == value
+
+
+def test_bancho_does_not_swallow_next_address():
+    """番町の後ろに続く別の住所をまたいで伸ばさない（2件は入れ子にならず別々）。"""
+    text = "東京都千代田区四番町の東京都港区三田1番"
+    values = sorted(h.value for h in detect(normalize(text)) if h.pii_type == "address")
+    assert values == ["東京都千代田区四番", "東京都港区三田1番"]
+
+
+def test_many_bancho_addresses_stay_fast():
+    """番町の住所が何千行も並ぶ本文で、件数の二乗で遅くならない。"""
+    text = "\n".join(["東京都千代田区四番町5番地9"] * 8000)
+    t0 = time.perf_counter()
+    values = [h.value for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert time.perf_counter() - t0 < 2.0
+    assert len(values) == 8000 and set(values) == {"東京都千代田区四番町5番地9"}
 
 
 def test_address_dummy_covers_ban_and_go():

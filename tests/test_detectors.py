@@ -592,6 +592,46 @@ def test_kana_name_honorific_not_found(text):
 
 
 @pytest.mark.parametrize(
+    "text, value, conf",
+    [
+        ("山田太郎 様", "山田太郎 様", "MEDIUM"),
+        ("山田太郎　殿", "山田太郎 殿", "MEDIUM"),  # 全角の空白は normalize で半角になる
+        ("山田 太郎 様", "山田 太郎 様", "MEDIUM"),  # 姓と名の間の空白と敬称の前の空白の両方
+        ("田中部長 殿", "田中部長 殿", "MEDIUM"),
+        ("鈴木一郎 様へ", "鈴木一郎 様", "MEDIUM"),
+        ("東海林健一 様", "東海林健一 様", "LOW"),  # よくある姓で始まらない漢字5字
+        ("山田太郎 様方", "山田太郎 様", "MEDIUM"),  # 空白の無い「山田太郎様方」と同じく世帯主の名前を拾う
+    ],
+)
+def test_name_honorific_after_space(text, value, conf):
+    """敬称の前に空白がある宛名を、空白の無い形と同じ確度で拾う（値は空白と敬称を含む）。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name) for h in hits] == [(value, conf)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "お客 様",
+        "関係者 様",
+        "ご担当者 様",
+        "システムの仕 様",
+        "表示 様式",
+        "以下の 様子",
+        "天皇陛下 殿下",
+        "記念 殿堂",
+        "各位 様",
+        "東海林健一 様方",  # 漢字3〜5字の経路は空白の無い形と同じく様方を拾わない
+        "各種業界 様々な",
+    ],
+)
+def test_name_honorific_after_space_not_found(text):
+    assert "name" not in types_of(text)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "z@FlaxRobertaPreLayerNormLayerCollection.setup.",  # 実在しない TLD（Python の識別子）

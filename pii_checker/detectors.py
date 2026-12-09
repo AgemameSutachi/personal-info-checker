@@ -483,6 +483,49 @@ def _kana_name_hits(text: str) -> list[Hit]:
     return hits
 
 
+# 敬称の前に空白を1つ置いた宛名（「山田太郎 様」「田中部長　殿」）。RE_NAME_HONORIFIC・RE_NAME_HONORIFIC_ANY（Rust 版も同じ式）は
+# 敬称の直前の空白を越えないので、空白の後ろの敬称を手がかりに、空白を詰めた手前の窓で同じ判定をして足す。
+# 「様式」「様子」「様態」「様々」「殿堂」「殿下」は敬称でない。「様方」は空白の無い形と同じく、よくある姓の経路だけで拾う
+_RE_SPACE_BEFORE_HONORIFIC = re.compile(r"(?<=[一-龥々])[ 　](?:様(?![式子態々])|殿(?![堂下方]))")
+_SPACED_HONORIFIC_WINDOW = 8  # 姓（3字）＋空白＋名（3字）が収まる長さ
+
+
+def _is_kanji(c: str) -> bool:
+    return "一" <= c <= "龥"
+
+
+def _spaced_honorific_hits(text: str) -> list[Hit]:
+    """敬称の前に空白がある宛名を、空白の無い形と同じ規則名・確度で拾う。値は空白と敬称を含む元の並び。
+
+    よくある姓で始まるもの（RE_NAME_HONORIFIC と同じ形・4字以上は 中）を先に、無ければ漢字3〜5字（RE_NAME_HONORIFIC_ANY と
+    同じ形・低）を試す。どちらも手前が漢字のものは拾わない。除外の語（HONORIFIC_STOP・仕様の類）は _drop_false_shapes が落とす。
+    """
+    hits: list[Hit] = []
+    for t in _RE_SPACE_BEFORE_HONORIFIC.finditer(text):
+        sp = t.start()
+        lo = max(0, sp - _SPACED_HONORIFIC_WINDOW)
+        win = text[lo:sp] + text[sp + 1 : t.end()]
+        found = None
+        for s in range(lo, sp):
+            if s > 0 and _is_kanji(text[s - 1]):
+                continue
+            m = _RE_NAME_HONORIFIC_BODY.fullmatch(win, s - lo)
+            if m is not None:
+                conf = Confidence.MEDIUM if len(m.group(0)) >= 4 else Confidence.LOW
+                found = (s, conf, "よくある姓＋敬称")
+                break
+        if found is None and text[t.end() : t.end() + 1] != "方":
+            s = sp
+            while s > 0 and (_is_kanji(text[s - 1]) or text[s - 1] == "々"):
+                s -= 1
+            if 3 <= sp - s <= 5 and not HONORIFIC_STOP.search(text[s:sp]):
+                found = (s, Confidence.LOW, "漢字の名前＋様・殿")
+        if found is not None:
+            s, conf, rule = found
+            hits.append(Hit("name", conf, text[s : t.end()], s, t.end(), rule))
+    return hits
+
+
 NAME_LABEL_EN_RULE = "英語の氏名の見出し語＋よくある姓の名前"
 # 「My name: 山田太郎」「the name: …」のように、空白を挟んで前に置いても別の物の名前にならない語（小文字で比べる）
 EN_NAME_LABEL_OK_BEFORE = frozenset(
@@ -1835,7 +1878,7 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
             hits = _dedupe(hits + split_hits)
     if "様" in text or "殿" in text:
         # カタカナの宛名は Rust 版の式に無いので、両方の経路の後で足す（空白つきの住所が氏名との重なりを見るので先に）
-        kana_hits = _kana_name_hits(text)
+        kana_hits = _kana_name_hits(text) + _spaced_honorific_hits(text)
         if kana_hits:
             hits = _dedupe(hits + kana_hits)
     hits = _address_spaced_hits(text, header, hits)
@@ -2957,11 +3000,8 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                 continue
         elif h.rule == "漢字の名前＋様・殿":
             nxt = text[h.end : h.end + 1]
-            if (
-                h.value[-2:] in _HONORIFIC_WORDS
-                or h.value.endswith(_HONORIFIC_LONG_WORDS)
-                or (nxt and nxt in _HONORIFIC_NOT_AFTER)
-            ):
+            v = h.value.replace(" ", "").replace("　", "")  # 敬称の前の空白（「神 様」）は詰めて比べる
+            if v[-2:] in _HONORIFIC_WORDS or v.endswith(_HONORIFIC_LONG_WORDS) or (nxt and nxt in _HONORIFIC_NOT_AFTER):
                 continue
         out.append(h)
     return out

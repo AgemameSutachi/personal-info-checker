@@ -87,15 +87,25 @@ def handle_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, 
         scan_copy_rows(text, table, columns, col, item)
         return
 
+    quote_reason = ""
     if blob.ext in SQL_EXTS or looks_like_sql(text):
         col.pos_layout = "sqldump"  # 対処のために、表・行・列で位置を集める（COPY の行・INSERT の組）
         scan_sql_text(text, col, item)
     elif blob.ext in (".csv", ".tsv", ".tab") or (blob.ext not in SOURCE_EXTS and _looks_tabular(text)):
-        _scan_delimited(text, col, item)
+        quote_reason = _scan_delimited(text, col, item)
     else:
         col.pos_layout = "lines"  # 対処のために、行番号で位置を集める（空のままなら集めない）
         col.add_lines(text, method="本文")
-    scan_embedded_base64(ctx, blob, item, text, depth)
+    if not quote_reason:
+        scan_embedded_base64(ctx, blob, item, text, depth)
+        return
+    from ..engine import PartialScan
+
+    try:
+        scan_embedded_base64(ctx, blob, item, text, depth)
+    except PartialScan as e:
+        raise PartialScan(f"{quote_reason}。{e}") from None
+    raise PartialScan(quote_reason)
 
 
 MAGICS = (
@@ -336,14 +346,24 @@ def _handle_huge_text(ctx: ScanContext, blob: Blob, item: ItemResult, col: Colle
             from openpyxl.utils import get_column_letter
 
             col.pos_layout = "csv" + delim
+            stats: dict = {}
             col.add_table(
-                csv.reader(lines(), delimiter=delim),
+                csv_rows_repaired(lines(), delim, stats),
                 lambda r, c: f"{r}行目 {get_column_letter(c + 1)}列",
                 method="区切り文字の表",
             )
             item.method = f"巨大な表（{enc}）を少しずつ読み取り"
-            opener.finish()
-            return
+            quote_reason = csv_quote_reason(stats)
+            if not quote_reason:
+                opener.finish()
+                return
+            from ..engine import PartialScan
+
+            try:
+                opener.finish()
+            except PartialScan as e:
+                raise PartialScan(f"{quote_reason}。{e}") from None
+            raise PartialScan(quote_reason)
         line_no = 0
         buf: list[str] = []
 
@@ -427,19 +447,159 @@ def _looks_tabular(text: str) -> bool:
     return False
 
 
-def _scan_delimited(text: str, col: Collector, item: ItemResult) -> None:
+def _swallowed_rows(taken: list[str], width: int, delim: str) -> bool:
+    """複数の物理的な行にまたがった1行（taken）が、閉じていない引用符で後ろの表の行を呑んだものか。
+
+    2行目から後ろの物理的な行を1行ずつ `_row_like` で見て、表の行に見える行が、幅 4 列以上の表なら1行、3 列の表なら
+    2行（または最後の列で開いたままの行が1行）あれば呑んだとみなす（3 列は英語の住所の「IL, 62701, USA」のような行が
+    正しい複数行のセルにもあるため）。
+    """
+    if not width:
+        # 呑み始めが見出しの行（まだ幅が無い）なら、呑んだ物理的な行を単独で読んだ 3 列以上の列数のうち最も狭いもの
+        width = min((n for n in (_line_fields(ln, delim) for ln in taken) if n >= 3), default=0)
+        if not width:
+            return False
+    need = 2 if width == 3 else 1
+    hits = 0
+    for ln in taken[1:]:
+        hits += _row_like(ln, width, delim)
+        if hits >= need:
+            return True
+    return False
+
+
+def _line_fields(ln: str, delim: str) -> int:
+    import csv
+
+    return len(next(csv.reader([ln], delimiter=delim), []))
+
+
+def _row_like(ln: str, width: int, delim: str) -> int:
+    """呑んだ範囲の中の物理的な行が、行の頭から始まる表の行に見えるか（0: 見えない・1: 見える・2: 強く見える）。
+
+    引用符が偶数個なら、最初の引用符が列の頭にあり（前のセルを閉じる引用符で始まる行は、正しい複数行のセルの続き）、
+    単独で読んで列が表の幅以上なら 1。奇数個なら、列の頭で開いたまま閉じない引用符があり（「""」の片割れ・
+    すぐ区切りか行の終わりが続くものは外す）、行全体の区切りが「幅−1」個以上なら 1、その引用符が最後の列にあれば 2
+    （閉じない引用符が続けて出ると、呑んだ範囲の中の表の行も引用符が奇数個になる。2 は 3 列の表でも1行で呑んだとみなす）。
+    正しい複数行のセルの閉じの行（「芝公園4-2",090-…」「f, g, h"」）は、閉じる引用符が列の頭に無いので数えない。
+    """
+    n_delim = ln.count(delim)
+    if n_delim < width - 1:
+        return 0  # 速さのため、区切りが足りない行は読まずに外す
+    if ln.count('"') % 2 == 0:
+        i = ln.find('"')
+        if i > 0 and ln[i - 1] != delim:
+            return 0
+        return 1 if _line_fields(ln, delim) >= width else 0
+    pos = len(ln)
+    while True:
+        i = ln.rfind('"', 0, pos)
+        if i < 0:
+            return 0
+        if (i == 0 or ln[i - 1] == delim) and ln.count('"', i) % 2:
+            if ln[i + 1 : i + 2] in ('"', delim, "\r", "\n", ""):
+                return 0
+            return 2 if ln.count(delim, 0, i) == width - 1 else 1
+        pos = i
+
+
+def _ends_in_open_quote(taken: list[str], delim: str) -> bool:
+    """物理的な行の並びを1行として読むと、引用符が閉じないままデータが終わるか（a"b のような囲みでない引用符は外す）。"""
+    import csv
+
+    try:
+        for _ in csv.reader(taken, delimiter=delim, strict=True):
+            pass
+    except csv.Error as e:
+        return "unexpected end of data" in str(e)
+    return False
+
+
+def csv_rows_repaired(lines, delim: str, stats: dict):
+    """csv.reader の行を返す。閉じていない引用符で後ろの行を呑んだ行は、元の行ごとに読み直して返す。
+
+    途中の閉じない引用符（「"東京都港区,メモ」）は、後ろの行を1つのセルに呑み、そこに書かれた氏名を
+    取りこぼしていた。csv.reader に渡した物理的な行を残し（tee）、複数の行にまたがった1行が `_swallowed_rows` に
+    当たれば、物理的な行を1行ずつ読み直して返す（stats["repaired"] に呑み始めの行番号と行数）。
+    表の幅は、1つの物理的な行で読めた 3 列以上の行のうち最も狭いもの（先頭の題の行・「sep=,」・末尾の空の列を
+    省いた行に左右されないため）。3 列以上の行がまだ無ければ（2 列以下の表）見ない。
+    最後の1行が閉じない引用符のままファイルが終わるなら stats["unclosed_tail"] にその行の頭の行番号を入れる。
+    """
+    import csv
+
+    consumed: list[str] = []
+    lineno = 0
+
+    def tee():
+        nonlocal lineno
+        for ln in lines:
+            lineno += 1
+            consumed.append(ln)
+            yield ln
+
+    reader = csv.reader(tee(), delimiter=delim)
+    width = 0
+    last: list[str] = []
+    last_start = 0
+    while True:
+        consumed.clear()
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        start = lineno - len(consumed) + 1
+        if len(consumed) == 1:
+            if len(row) >= 3 and (not width or len(row) < width):
+                width = len(row)
+        elif _swallowed_rows(consumed, width, delim):
+            stats.setdefault("repaired", []).append((start, len(consumed)))
+            taken = list(consumed)
+            for ln in taken:
+                yield next(csv.reader([ln], delimiter=delim), [])
+            last = []
+            continue
+        last = list(consumed)
+        last_start = start
+        yield row
+    if last and _ends_in_open_quote(last, delim):
+        stats["unclosed_tail"] = last_start
+
+
+def csv_quote_reason(stats: dict) -> str:
+    """閉じていない引用符を見つけたときの簡易検査の理由（無ければ空）。"""
+    reasons = []
+    places = stats.get("repaired")
+    if places:
+        where = "テキストとして開いたときの " + "・".join(f"{s}行目から {n} 行" for s, n in places[:3])
+        where += "ほか" if len(places) > 3 else ""
+        reasons.append(
+            f"閉じていない引用符で、後ろの行が1つのセルにまとまっていた所が {len(places)} か所あった（{where}）。"
+            "その行を1行ずつ読み直して検査した（その行がどの列に入るかは正しくない可能性がある）"
+        )
+    if stats.get("unclosed_tail"):
+        reasons.append(
+            f"テキストとして開いたときの {stats['unclosed_tail']}行目で開いた引用符がファイルの終わりまで閉じていない"
+            "（ファイルが途中で切れているか、引用符の付け方が崩れている可能性がある）"
+        )
+    return "。".join(reasons)
+
+
+def _scan_delimited(text: str, col: Collector, item: ItemResult) -> str:
+    """区切り文字の表として検査する。閉じていない引用符を見つけたら、簡易検査の理由を返す（無ければ空）。"""
     import csv
     import io
 
     sample = text[:20000]
     delim = "\t" if sample.count("\t") > sample.count(",") else ","
     csv.field_size_limit(2**31 - 1)  # 巨大なセルでも止まらないように
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    stats: dict = {}
+    reader = csv_rows_repaired(io.StringIO(text), delim, stats)
     from openpyxl.utils import get_column_letter
 
     col.pos_layout = "csv" + delim  # 対処のために、行・列で位置を集める
     col.add_table(reader, lambda r, c: f"{r}行目 {get_column_letter(c + 1)}列", method="区切り文字の表")
     item.method += f"・表として読み取り（区切り「{'タブ' if delim == chr(9) else 'カンマ'}」）"
+    return csv_quote_reason(stats)
 
 
 BLOCK_TAGS = re.compile(

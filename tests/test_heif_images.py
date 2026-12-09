@@ -364,3 +364,59 @@ def test_opener_counting_fewer_images_is_partial(tmp_path, monkeypatch):
     item = scan(tmp_path, data)
     assert item.status == Status.PARTIAL and "開けなかった画像 2 枚" in item.reason, (item.status, item.reason)
     assert "phone" in item.finding_counts and "ほか 2 枚" in item.method, item.method
+
+
+def _no_windows_codec(data):
+    raise ValueError("[WinError -2003292336]")
+
+
+@needs_ocr
+def test_avif_opens_with_pillow_without_windows_codec(tmp_path, monkeypatch):
+    """Windows の AV1 の部品も pillow-heif も無い PC でも、AVIF は Pillow 自身の部品で開き、ほかの画像も読む。"""
+    other = _primary_data(pil_avif(NAME_LINE))
+    data = add_images(pil_avif(PHONE_LINE), [{"data": other}])
+    monkeypatch.setattr(ocr, "open_with_wic", _no_windows_codec)
+    monkeypatch.setitem(sys.modules, "pillow_heif", None)  # 入っていない
+    item = scan(tmp_path, data)
+    assert item.status == Status.SCANNED, (item.status, item.reason)
+    assert "phone" in item.finding_counts and "name" in item.finding_counts, item.finding_counts
+    assert "Pillow の AVIF の部品で開いた" in item.method and "ほか 1 枚" in item.method, item.method
+
+
+def test_heic_without_pillow_heif_is_not_opened_by_pillow(tmp_path, monkeypatch):
+    """pillow-heif が無ければ、HEIC は Pillow の AVIF の部品では開かず、拡張の入れ方を案内する。"""
+    data = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic" + b"\x00" * 64
+    monkeypatch.setattr(ocr, "is_available", lambda: True)
+    monkeypatch.setattr(ocr, "open_with_wic", _no_windows_codec)
+    monkeypatch.setitem(sys.modules, "pillow_heif", None)
+    assert misc._open_heif_with_pillow(data) is None
+    item = scan(tmp_path, data, name="photo.heic")
+    assert item.status == Status.UNCHECKABLE and "HEVC ビデオ拡張機能" in item.reason, (item.status, item.reason)
+
+
+def test_broken_avif_with_pillow_shows_av1_help(tmp_path, monkeypatch):
+    """Pillow 自身の部品でも開けない AVIF は、壊れている可能性と AV1 の拡張の入れ方を出す。"""
+    data = pil_avif(PHONE_LINE)
+    _s, _e, ch = _meta(data)
+    pitm = int.from_bytes(data[ch[b"pitm"][0] + 4 : ch[b"pitm"][0] + 6], "big")
+    _method, _ref, extents = heif._parse_iloc(data, *ch[b"iloc"])[pitm]
+    broken = bytearray(data)
+    off, n = extents[0]
+    broken[off : off + n] = b"\xff" * n  # 画像のデータを壊す
+    monkeypatch.setattr(ocr, "is_available", lambda: True)
+    monkeypatch.setattr(ocr, "open_with_wic", _no_windows_codec)
+    monkeypatch.setitem(sys.modules, "pillow_heif", None)
+    item = scan(tmp_path, bytes(broken))
+    assert item.status == Status.UNCHECKABLE, (item.status, item.reason)
+    assert "壊れている可能性" in item.reason and "AV1 ビデオ拡張機能" in item.reason, item.reason
+
+
+def test_truncated_avif_with_pillow_is_broken_not_missing_codec(tmp_path, monkeypatch):
+    """前半だけの AVIF は Pillow の AVIF の部品が作りを読めずに断る。部品が無い扱いにせず、壊れている可能性を出す。"""
+    data = pil_avif(PHONE_LINE)
+    monkeypatch.setattr(ocr, "is_available", lambda: True)
+    monkeypatch.setattr(ocr, "open_with_wic", _no_windows_codec)
+    monkeypatch.setitem(sys.modules, "pillow_heif", None)
+    item = scan(tmp_path, data[: len(data) // 2])
+    assert item.status == Status.UNCHECKABLE, (item.status, item.reason)
+    assert "壊れている可能性" in item.reason and "この PC の Windows では" not in item.reason, item.reason

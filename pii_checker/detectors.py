@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import logging
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -610,6 +610,28 @@ def fold_variants(text: str) -> str:
     if text.isascii() or not _RE_VARIANT.search(text):  # 日本語の本文で検出の約3%
         return text
     return _RE_VARIANT.sub(_fold_one, text)
+
+
+# 異体字セレクタ（字形を選ぶ印。「葛」の後ろの U+E0100 など・IVS と標準の FE00〜FE0F）。字の後ろに付く見えない文字で、
+# NFKC でも消えない。挟まると「山崎 太郎様」の姓と名がつながらず0件になるので、落として探し、位置を元の本文へ写し戻す
+_RE_SELECTOR = re.compile("[" + chr(0xFE00) + "-" + chr(0xFE0F) + chr(0xE0100) + "-" + chr(0xE01EF) + "]")
+
+
+def strip_selectors(text: str) -> tuple[str, list[int] | None]:
+    """異体字セレクタを落とした本文と、落とした所の一覧を返す（セレクタが無ければ (text, None)）。
+
+    一覧は、落とした1字ごとに「落とした本文でその字の直後に来る字の位置」を昇順に並べたもの（_orig_pos で元の位置へ戻す）。
+    本文の字数ぶんの対応表は作らない（数百万字の本文で 300MB を超えたため。絵文字の U+FE0F の多い本文もこの道を通る）。
+    """
+    if text.isascii() or not _RE_SELECTOR.search(text):
+        return text, None
+    marks = [m.start() - k for k, m in enumerate(_RE_SELECTOR.finditer(text))]
+    return _RE_SELECTOR.sub("", text), marks
+
+
+def _orig_pos(marks: list[int], i: int) -> int:
+    """セレクタを落とした本文の位置 i の字の、元の本文での位置。"""
+    return i + bisect_right(marks, i)
 
 
 def my_number_is_valid(digits: str) -> bool:
@@ -1494,7 +1516,14 @@ def _detect_uncached(text: str, header: str | None) -> list[Hit]:
     """detect の本体（覚え書きを通さない）。
 
     異体字を寄せた本文（fold_variants）で探し、値は元の本文の同じ位置の字に戻す（「山﨑 太郎様」は「山崎 太郎様」ではなく元の字で返す）。
+    異体字セレクタは落として探し（strip_selectors）、位置と値を元の本文へ写し戻す（値は字の後ろのセレクタも含めて返す）。
     """
+    stripped, marks = strip_selectors(text)
+    if marks is not None:
+        hits = _detect_uncached(stripped, None if header is None else strip_selectors(header)[0])
+        for h in hits:
+            _map_back(h, text, stripped, marks)
+        return hits
     original = text
     text = fold_variants(text)
     if header is not None:
@@ -1515,6 +1544,34 @@ def _detect_uncached(text: str, header: str | None) -> list[Hit]:
             if i >= 0:
                 h.value = original[i : i + len(h.value)]
     return hits
+
+
+def _orig_span(text: str, stripped_len: int, marks: list[int], start: int, end: int) -> tuple[int, int]:
+    """セレクタを落とした本文の [start, end) を元の本文の範囲にする（終わりの字の後ろのセレクタも含める）。"""
+    if start >= stripped_len:
+        return len(text), len(text)
+    o_start = _orig_pos(marks, start)
+    if end <= start:
+        return o_start, o_start
+    o_end = _orig_pos(marks, min(end, stripped_len) - 1) + 1
+    while o_end < len(text) and _RE_SELECTOR.match(text[o_end]):
+        o_end += 1
+    return o_start, o_end
+
+
+def _map_back(h: Hit, text: str, stripped: str, marks: list[int]) -> None:
+    """セレクタを落とした本文で見つけた検出の位置と値を、元の本文（text）へ写し戻す。"""
+    n = len(stripped)
+    if stripped[h.start : h.end] == h.value:
+        h.start, h.end = _orig_span(text, n, marks, h.start, h.end)
+        h.value = text[h.start : h.end]
+        return
+    # 位置と値が合わない検出（列見出しの値）は、位置はそのまま写し、値は位置より後ろの同じ並びから戻す
+    i = stripped.find(h.value, h.start) if h.value else -1
+    h.start, h.end = _orig_span(text, n, marks, h.start, h.end)
+    if i >= 0:
+        vs, ve = _orig_span(text, n, marks, i, i + len(h.value))
+        h.value = text[vs:ve]
 
 
 # カード番号の区切り方として普通の並び（4桁ずつ・最後だけ1〜7桁、Amex の 4-6-5、Diners の 4-6-4）
@@ -2536,7 +2593,7 @@ def _mask_digits_keep_last(value: str, keep: int = 4) -> str:
 
 def mask_value(pii_type: str, value: str) -> str:
     """レポートに載せる形へマスクする（元の値に戻せない程度に隠す）。"""
-    v = value.strip()
+    v = strip_selectors(value.strip())[0]  # 見えない異体字セレクタを伏せ字1つに数えない
     if not v:
         return v
     if pii_type == "email":

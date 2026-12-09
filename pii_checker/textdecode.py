@@ -15,9 +15,10 @@ from typing import Iterator
 # 姓の寄せの表（detectors.VARIANT_FOLD）にある拡張A の「㟢」・拡張B〜H（U+20000〜323AF）。拡張A と互換漢字の区画の
 # 全部を入れると、バイナリを2バイトずつ読んだ乱れた漢字の並びがつながり、実ファイル（System32 と Program Files の
 # 4,000 件）で「名前」の誤検出が 248 件増えた（9割が拡張A の字・残りが12字以外の互換漢字）。拡張B 以降はサロゲートの
-# 対でしか出ないので、同じ 4,000 件で誤検出は増えなかった。ビッグエンディアンの読みは12字だけ（RE_GOOD_RUN_BE）
+# 対でしか出ないので、同じ 4,000 件で誤検出は増えなかった。ビッグエンディアンの読みは12字だけ（RE_GOOD_RUN_BE）。
+# 字の後ろに付く異体字セレクタ（IVS・U+E0100〜E01EF）も、並びが切れないように入れる（検出は detectors.strip_selectors が落として探す）
 _COMPAT_KANJI = "﨎﨏﨑﨓﨔﨟﨡﨣﨤﨧﨨﨩"
-_EXTRA_KANJI = rf"{_COMPAT_KANJI}㟢\U00020000-\U000323af"
+_EXTRA_KANJI = rf"{_COMPAT_KANJI}㟢\U00020000-\U000323af\U000e0100-\U000e01ef"
 # 生データ走査で「文字として意味のある並び」とみなす文字
 _GOOD = rf"0-9A-Za-z　-ヿ一-鿿{_EXTRA_KANJI}！-ﾟ@._%+\-:/()（）〒・、。 "
 RE_GOOD_RUN = re.compile(rf"[{_GOOD}]{{4,}}")

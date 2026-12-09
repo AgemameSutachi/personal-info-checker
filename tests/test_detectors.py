@@ -1291,6 +1291,69 @@ def test_variant_kanji_header_value_keeps_original(cell, value):
     assert [h.value for h in hits] == [value]
 
 
+IVS = chr(0xE0100)  # 異体字セレクタ（見えない字なので chr で書く）
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    "text, pii_type, value",
+    [
+        # セレクタが姓と名の間に挟まり、以前は0件（「氏名:」の後ろは姓だけ）だった
+        ("山崎" + IVS + " 太郎様", "name", "山崎" + IVS + " 太郎様"),
+        ("氏名: 山崎" + IVS + "太郎", "name", "山崎" + IVS + "太郎"),
+        ("辻" + chr(0xFE00) + " 太郎様", "name", "辻" + chr(0xFE00) + " 太郎様"),  # 標準の異体字セレクタ
+        ("山﨑" + IVS + " 太郎様", "name", "山﨑" + IVS + " 太郎様"),  # 互換漢字の寄せと重なる
+        ("住所: 葛" + IVS + "飾区立石1-2-3", "address", "葛" + IVS + "飾区立石1-2-3"),
+    ],
+)
+def test_ivs_found_with_original_value(monkeypatch, text, pii_type, value, use_rust):
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    norm = normalize(text)
+    hits = [h for h in detect(norm) if h.pii_type == pii_type]
+    assert [h.value for h in hits] == [value]  # 値はセレクタも含めた元の字
+    assert norm[hits[0].start : hits[0].end] == value
+    detectors._short_cache.clear()
+
+
+def test_ivs_positions_after_selector():
+    # セレクタの後ろの検出も、元の本文の位置で返る
+    text = normalize("山崎" + IVS + "様 電話 03-1234-5678")
+    hits = [h for h in detect(text) if h.pii_type == "phone"]
+    assert [(h.value, text[h.start : h.end]) for h in hits] == [("03-1234-5678", "03-1234-5678")]
+
+
+def test_ivs_header_value_and_mask():
+    hits = [h for h in detect(normalize(" 葛" + IVS + "西花子"), "氏名") if h.pii_type == "name"]
+    assert [h.value for h in hits] == ["葛" + IVS + "西花子"]
+    # 伏せた値では見えないセレクタを伏せ字に数えない
+    assert mask_value("name", "山崎" + IVS + " 太郎様") == mask_value("name", "山崎 太郎様")
+
+
+def test_ivs_same_value_for_allow_list_and_distinct_count():
+    from pii_checker.engine import distinct_key
+    from pii_checker.userrules import normalize_allow
+
+    # 許可リストの「山崎太郎」で外れ、異なる値の数えでも同じ人を2人と数えない（敬称の前に印があっても）
+    assert normalize_allow("山崎" + IVS + "太郎") == normalize_allow("山崎太郎")
+    assert distinct_key("name", "山崎" + IVS + " 太郎様") == distinct_key("name", "山崎 太郎様")
+    assert distinct_key("name", "山崎 太郎" + IVS + "様") == distinct_key("name", "山崎太郎")
+
+
+def test_ivs_many_selectors_positions():
+    # 先頭・連続・末尾のセレクタと、複数の検出の位置が元の本文と合う
+    text = normalize(IVS + "山崎" + IVS + IVS + " 太郎様 電話 03-1234-5678" + IVS + " 住所: 葛" + IVS + "飾区立石1-2-3")
+    hits = detect(text)
+    assert {h.pii_type for h in hits} >= {"name", "phone", "address"}
+    for h in hits:
+        assert text[h.start : h.end] == h.value
+
+
 @pytest.mark.parametrize(
     "text",
     [

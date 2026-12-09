@@ -247,6 +247,21 @@ RE_PENSION = re.compile(rf"(?:基礎年金番号|年金番号)[^0-9\n]{{0,12}}?(
 RE_INSURANCE = re.compile(
     r"(?:被保険者番号|保険者番号|記号番号|保険証番号)[^0-9A-Za-z\n]{0,8}?([0-9A-Za-z][0-9A-Za-z\-]{3,19})"
 )
+# 記号と番号を分けて書いた保険証（「被保険者証 記号 12345 番号 678」「保険証 記号:1234 番号:56」
+# 「保険証 記号・番号 12345・678」「被保険者記号 12 被保険者番号 34」）。記号・番号とも短いので、保険証の語から
+# 同じ文の 20 字以内に「記号」が来て、すぐ後ろに「番号」が続く形だけ（グループ1が語と記号のあいだ、2・3が記号と番号、
+# 4・5が「記号・番号」の形の記号と番号）。
+# 値は記号と番号の2件（あいだの「番号」の語は伏せない）。Rust 版には無く、_detect_plain で両方の経路の後に足す
+_INS_SYM = r"([0-9A-Za-z][0-9A-Za-z\-]{0,9})(?![0-9A-Za-z\-])"
+_INS_NUM = r"([0-9][0-9\-]{0,9})(?![0-9\-])"
+RE_INSURANCE_SPLIT = re.compile(
+    r"(?:被保険者証|保険証|資格確認書|被保険者(?=記号))([^\n。.!?]{0,20}?)記号(?:"
+    rf"[ \t:=・]{{0,3}}{_INS_SYM}[ \t、,/]{{0,3}}(?:被保険者)?番号[ \t:=・]{{0,3}}{_INS_NUM}"
+    rf"|[・/]番号[ \t:=]{{0,3}}{_INS_SYM}[・/]{_INS_NUM})"
+)
+# 保険証の語と記号のあいだにこの語があれば、ゆうちょ・銀行の「記号 … 番号 …」とみなして拾わない
+_RE_INSURANCE_SPLIT_BANK = re.compile(r"振込|振替|口座|通帳|ゆうちょ|貯金|銀行|郵便")
+INSURANCE_SPLIT_RULES = ("保険証の記号（番号と分けた形）", "保険証の番号（記号と分けた形）")
 # 在留カード番号（英字2＋数字8＋英字2）。語の無いものは型番などと区別できないので拾わない
 RE_RESIDENCE_CARD = re.compile(
     r"(?:在留カード番号|在留カード)[^A-Za-z0-9\n]{0,12}?([A-Z]{2}[0-9]{8}[A-Z]{2})(?![A-Za-z0-9])"
@@ -1688,6 +1703,16 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         at_hits = _email_at_word_hits(text)
         if at_hits:  # 列見出しが「メール」の値と重なれば1件にまとめる
             hits = _dedupe(hits + at_hits)
+    if "記号" in text:
+        # 口座・電話など別の種類の検出と重なる値は、その種類の値とみなして足さない（同じ値を二重に数えない）
+        split_hits = _insurance_split_hits(text)
+        if split_hits:
+            others = sorted((h.start, h.end) for h in hits if h.pii_type != "health_insurance")
+            starts = [s for s, _ in others]
+            max_end = list(accumulate((e for _, e in others), max))
+            split_hits = [s for s in split_hits if not ((i := bisect_left(starts, s.end)) and max_end[i - 1] > s.start)]
+        if split_hits:
+            hits = _dedupe(hits + split_hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
         _extend_address_tails(text, hits)
@@ -1948,6 +1973,29 @@ def _email_at_word_hits(text: str) -> list[Hit]:
             continue
         conf = Confidence.LOW if ROLE_EMAIL.match(plain) else Confidence.MEDIUM
         hits.append(Hit("email", conf, m.group(0), m.start(), m.end(), EMAIL_AT_WORD_RULE))
+    return hits
+
+
+def _insurance_split_hits(text: str) -> list[Hit]:
+    """記号と番号を分けて書いた保険証の検出（RE_INSURANCE_SPLIT）。
+    次は拾わない: 記号に数字の無いもの（「記号 なし」）・記号と番号を合わせて英数字4字未満（「図の記号 1 番号 2」）・
+    語と記号のあいだに口座の語があるもの（「保険証の写しを添付、振込先 記号 … 番号 …」）・ゆうちょの記号番号の形
+    （1で始まり0で終わる5桁の記号＋6〜8桁の番号）。
+    """
+    hits = []
+    for m in RE_INSURANCE_SPLIT.finditer(text):
+        g = 2 if m.group(2) is not None else 4
+        sym, num = m.group(g), m.group(g + 1)
+        if not any(c.isdigit() for c in sym) or len(re.sub(r"[^0-9A-Za-z]", "", sym + num)) < 4:
+            continue
+        if (
+            _RE_INSURANCE_SPLIT_BANK.search(m.group(1))
+            or re.fullmatch(r"1[0-9]{3}0", sym)
+            and re.fullmatch(r"[0-9]{6,8}", num)
+        ):
+            continue
+        for k, rule in enumerate(INSURANCE_SPLIT_RULES):
+            hits.append(Hit("health_insurance", Confidence.MEDIUM, m.group(g + k), m.start(g + k), m.end(g + k), rule))
     return hits
 
 
@@ -2924,7 +2972,9 @@ def mask_value(pii_type: str, value: str) -> str:
         "member_id",
         "phone",
     ):
-        return _mask_digits_keep_last(v, 4 if len(re.sub(r"[^0-9A-Za-z]", "", v)) > 6 else 2)
+        # 英数字が4字以下の短い値（保険証の記号・番号を分けた形の「03」「1」）は、残すと大半が見えるので全部伏せる
+        n = len(re.sub(r"[^0-9A-Za-z]", "", v))
+        return _mask_digits_keep_last(v, 4 if n > 6 else (2 if n > 4 else 0))
     if pii_type == "name":
         return v[:1] + "＊" * max(1, min(len(v) - 1, 6))
     if pii_type == "address":

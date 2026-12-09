@@ -545,6 +545,53 @@ def test_insurance_split_not_found(text):
 
 
 @pytest.mark.parametrize(
+    "text, value, conf",
+    [
+        ("ヤマダ タロウ様", "ヤマダ タロウ様", "MEDIUM"),
+        ("ヤマダ　タロウ様", "ヤマダ タロウ様", "MEDIUM"),  # 全角の空白は normalize で半角になる
+        ("ｻﾄｳ ｼﾞﾛｳ様", "サトウ ジロウ様", "MEDIUM"),  # 半角カナも normalize で寄せて拾う
+        ("請求先: オオタニ ショウヘイ殿 御中", "オオタニ ショウヘイ殿", "MEDIUM"),  # 長い読みを先に試す
+        ("スズキ ハナコ 様", "スズキ ハナコ 様", "MEDIUM"),
+        ("ヤマダタロウ様", "ヤマダタロウ様", "LOW"),  # 姓と名の切れ目が分からない
+        ("タナカ様へ", "タナカ様", "LOW"),
+        ("サトウ・タロウ様", "サトウ・タロウ様", "MEDIUM"),  # 中黒の区切り
+        ("タナカ シュンイチロウ様", "タナカ シュンイチロウ様", "MEDIUM"),  # 8字の名
+        ("サトー様", "サトー様", "LOW"),  # 長音で書いた姓
+    ],
+)
+def test_kana_name_honorific(text, value, conf):
+    """カタカナで書いた宛名（よくある姓の読み＋名＋様・殿）を氏名として拾う。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name) for h in hits] == [(value, conf)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+def test_kana_name_honorific_several_in_a_row():
+    """続けて書いた宛名は1件ずつ拾い、漢字の宛名と並んでも両方残る。"""
+    names = [h.value for h in detect(normalize("ヤマダ タロウ様、スズキ ハナコ様、山田様")) if h.pii_type == "name"]
+    assert names == ["ヤマダ タロウ様", "スズキ ハナコ様", "山田様"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ユーザー様",
+        "カスタマー様・オーナー様・メンバー様",
+        "セキュリティ様",  # 前がカタカナ（「セキ」は姓の読みだが語の途中）
+        "コバヤシ ユーザー様",  # 長音を含む語は名と読まない
+        "サポート センター様",
+        "ヤマダ様方",  # 様方は宛名を住所に入れた書き方（住所の検出に任せる）
+        "モリ殿堂入り",
+        "オノ ッタ様",  # 小さい字で始まる語は名でない
+        "タナカさん",  # カタカナの宛名は様・殿だけ
+    ],
+)
+def test_kana_name_honorific_not_found(text):
+    assert "name" not in types_of(text)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "z@FlaxRobertaPreLayerNormLayerCollection.setup.",  # 実在しない TLD（Python の識別子）

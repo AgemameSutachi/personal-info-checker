@@ -1251,6 +1251,46 @@ def test_surname_then_given_name_still_found(text):
     assert "name" in types_of(text)
 
 
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    "text, pii_type, value",
+    [
+        # 「﨑」（U+FA11）・「𠮷」（拡張B）は NFKC でも標準の字にならず、以前は1件も拾えなかった
+        ("山﨑 太郎様", "name", "山﨑 太郎様"),
+        ("氏名: 𠮷田太郎", "name", "𠮷田太郎"),
+        ("差出人 宮﨑 健太 電話", "name", "宮﨑 健太"),
+        # 姓の一覧に無い旧字の姓（髙橋・齋藤・中嶋・小澤・渡邉・櫻井）
+        ("髙橋 一郎様", "name", "髙橋 一郎様"),
+        ("齋藤 花子さん", "name", "齋藤 花子さん"),
+        ("担当: 中嶋 実", "name", "中嶋 実"),
+        ("名前: 山田 𠀋太", "name", "山田 𠀋太"),  # 名に拡張B の字
+        ("住所: 宮﨑県宮﨑市橘通東1-2-3", "address", "宮﨑県宮﨑市橘通東1-2-3"),
+    ],
+)
+def test_variant_kanji_found_with_original_value(monkeypatch, text, pii_type, value, use_rust):
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    norm = normalize(text)
+    hits = [h for h in detect(norm) if h.pii_type == pii_type]
+    assert [h.value for h in hits] == [value]  # 値は寄せた字ではなく元の字
+    assert norm[hits[0].start : hits[0].end] == value
+    detectors._short_cache.clear()
+
+
+@pytest.mark.parametrize(
+    "cell, value", [(" 山﨑太郎", "山﨑太郎"), ("　髙橋一郎", "髙橋一郎"), ("  山﨑 太郎  ", "山﨑 太郎")]
+)
+def test_variant_kanji_header_value_keeps_original(cell, value):
+    # 列見出しの値は空白を除いて位置 0 から返るので、位置ではなく値の場所で元の字に戻す
+    hits = [h for h in detect(normalize(cell), "氏名") if h.pii_type == "name"]
+    assert [h.value for h in hits] == [value]
+
+
 @pytest.mark.parametrize(
     "text",
     [

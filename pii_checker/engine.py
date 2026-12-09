@@ -112,7 +112,7 @@ RE_SECURITIES_HEADER = re.compile(
 # 末尾が人の名にまず来ない字（業・社・所…）のものは社名として下げる（「小松製作所」「山田工業」）。
 # 名の末尾にも来る字（行・学・信・道など）は入れない（迷うものは 中 のまま＝見落とさない側）
 # 名は漢字1〜3字か仮名2〜4字（「佐藤ハナ」「鈴木ひろし」）。姓だけの値（「山田」）も人とみなして下げない。
-# よくある姓の一覧に無い姓（「齋藤」）・ローマ字の名前は見分けられず、この列では 低 になる（割り切り・CHANGELOG に記載）
+# よくある姓の一覧に無い姓（「東海林」。旧字の「齋藤」「髙橋」は detectors.fold_variants で一覧の字に寄せて比べる）・ローマ字の名前は見分けられず、この列では 低 になる（割り切り・CHANGELOG に記載）
 RE_PERSON_LIKE_VALUE = re.compile(
     rf"(?:{detectors.SURNAMES})(?:[ 　]?(?:[一-龥々]{{1,3}}|[ぁ-ん]{{2,4}}|[ァ-ヶー]{{2,4}}))?"
 )
@@ -123,7 +123,7 @@ RE_ORG_TAIL = re.compile(
 
 def _person_like_value(v: str) -> bool:
     """値が人の名前の形（よくある姓＋名）で、社名の末尾の字で終わらないか。"""
-    s = v.strip()
+    s = detectors.fold_variants(v.strip())  # 「山﨑」「髙橋」も姓の一覧の字で比べる
     return bool(RE_PERSON_LIKE_VALUE.fullmatch(s)) and not RE_ORG_TAIL.search(s)
 
 

@@ -1354,6 +1354,132 @@ def test_ivs_many_selectors_positions():
         assert text[h.start : h.end] == h.value
 
 
+# 見えない書式の字（ゼロ幅の空白・つなぎ・語をつなぐ字・BOM・ソフトハイフン）。以前は挟まると氏名・電話・メールが0件
+INVISIBLE = [chr(0x200B), chr(0x200C), chr(0x200D), chr(0x2060), chr(0xFEFF), chr(0x00AD)]
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize("z", INVISIBLE, ids=["ZWSP", "ZWNJ", "ZWJ", "WJ", "BOM", "SHY"])
+@pytest.mark.parametrize(
+    "text, pii_type, value",
+    [
+        ("山田{z} 太郎様", "name", "山田{z} 太郎様"),
+        ("氏名: 山{z}田太郎", "name", "山{z}田太郎"),
+        ("電話 03-1234{z}-5678", "phone", "03-1234{z}-5678"),
+        ("taro{z}@example.co.jp", "email", "taro{z}@example.co.jp"),
+    ],
+)
+def test_invisible_format_found_with_original_value(monkeypatch, text, pii_type, value, z, use_rust):
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    norm = normalize(text.format(z=z))
+    hits = [h for h in detect(norm) if h.pii_type == pii_type]
+    assert [h.value for h in hits] == [value.format(z=z)]  # 値は見えない字も含めた元の並び
+    assert norm[hits[0].start : hits[0].end] == hits[0].value
+    detectors._short_cache.clear()
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # 見えない字を区切りに使った本文は、落としてつながっても元の本文の検出を残す
+        (
+            "mail:taro@example.co.jp" + chr(0x200B) + "tel:03-1234-5678",
+            {("email", "taro@example.co.jp"), ("phone", "03-1234-5678")},
+        ),
+        ("03-1234-5678" + chr(0x200B) + "090-1111-2222", {("phone", "03-1234-5678"), ("phone", "090-1111-2222")}),
+        ("taro@example.co.jp" + chr(0x200B) + "foo bar", {("email", "taro@example.co.jp")}),
+    ],
+)
+def test_invisible_format_as_separator_keeps_hits(text, expected):
+    _assert_separated(text, expected)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # 落とすとつながって1件になる形は、元の本文の検出を採る（評価の指摘）
+        (
+            "東京都千代田区丸の内1-2-3" + chr(0x200B) + "03-1234-5678",
+            {("address", "東京都千代田区丸の内1-2-3"), ("phone", "03-1234-5678")},
+        ),
+        ("山田様" + chr(0x200B) + "鈴木様", {("name", "山田様"), ("name", "鈴木様")}),
+        (
+            "山田様" + chr(0x200E) + "鈴木様" + chr(0x200E) + "佐藤様",
+            {("name", "山田様"), ("name", "鈴木様"), ("name", "佐藤様")},
+        ),
+        # 値の後ろの見えない書式の字は値に含めない（異体字セレクタは含める）
+        ("山田太郎様" + chr(0x200B) + "。", {("name", "山田太郎様")}),
+        ("taro@example.co.jp" + chr(0x00AD), {("email", "taro@example.co.jp")}),
+        ("電話 03-1234-5678" + chr(0x200E), {("phone", "03-1234-5678")}),
+    ],
+)
+def test_invisible_format_joined_hits_use_original(text, expected):
+    _assert_separated(text, expected)
+
+
+def test_invisible_format_in_long_line_searched_near_char():
+    # 長い行では見えない字の前後だけを元の本文で探す。窓の外の検出も、窓の端で切れた検出も正しく残る
+    pad = "あいうえお" * 100
+    text = pad + "mail:taro@example.co.jp" + chr(0x200B) + "tel:03-1234-5678 " + pad + " hanako@example.jp"
+    _assert_separated(
+        text, {("email", "taro@example.co.jp"), ("phone", "03-1234-5678"), ("email", "hanako@example.jp")}
+    )
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            "東京都千代田区丸の内1-2-3" + chr(0x200B) + "03-1234-5678",
+            {("address", "東京都千代田区丸の内1-2-3"), ("phone", "03-1234-5678")},
+        ),
+        ("山田様" + chr(0x200B) + "鈴木様", {("name", "山田様"), ("name", "鈴木様")}),
+    ],
+)
+def test_invisible_format_second_char_near_window_end(body, expected):
+    # 前の見えない字の窓の終わり近くに次の字があっても、窓を伸ばしてつながった検出を分ける（評価の2周目の指摘）
+    k = body.index(chr(0x200B))
+    text = "あ" * 300 + chr(0x200B) + "あ" * (498 - 301 - k) + body + " " + "い" * 300
+    assert text.index(chr(0x200B), 301) == 498
+    _assert_separated(text, expected)
+
+
+def test_invisible_format_on_every_line():
+    # 行ごとに見えない字がある本文（窓を合わせて本文の全体を1回探す）でも、行ごとの検出が揃う
+    line = "山田太郎様 電話 03-1234-5678 taro@example.co.jp" + chr(0x200E)
+    text = normalize("\n".join([line] * 50))
+    hits = detect(text)
+    assert sum(h.pii_type == "phone" for h in hits) == 50
+    assert sum(h.pii_type == "email" for h in hits) == 50
+    for h in hits:
+        assert text[h.start : h.end] == h.value
+
+
+def _assert_separated(text, expected):
+    norm = normalize(text)
+    hits = detect(norm)
+    assert {(h.pii_type, h.value) for h in hits} == expected
+    for h in hits:
+        assert norm[h.start : h.end] == h.value
+    assert [h.start for h in hits] == sorted(h.start for h in hits)
+
+
+def test_invisible_format_allow_list_and_distinct_count():
+    from pii_checker.engine import distinct_key
+    from pii_checker.userrules import normalize_allow
+
+    z = chr(0x200B)
+    assert normalize_allow("山崎" + z + "太郎") == normalize_allow("山崎太郎")
+    assert distinct_key("name", "山崎" + z + " 太郎様") == distinct_key("name", "山崎 太郎様")
+    assert mask_value("name", "山崎" + z + " 太郎様") == mask_value("name", "山崎 太郎様")
+
+
 @pytest.mark.parametrize(
     "text",
     [

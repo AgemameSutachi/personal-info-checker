@@ -484,6 +484,67 @@ def test_email_at_word_not_found(text):
 
 
 @pytest.mark.parametrize(
+    "text, values",
+    [
+        ("被保険者証 記号 12345 番号 678", ["12345", "678"]),
+        ("保険証 記号：1234 番号：56", ["1234", "56"]),
+        ("健康保険被保険者証　記号　ＡＢ１２　番号　３４", ["AB12", "34"]),  # 全角は NFKC で半角
+        ("資格確認書 記号 1-23 番号 4", ["1-23", "4"]),
+        ("保険証の記号 12 番号 345 を記入", ["12", "345"]),
+        ("保険証 記号 12345、番号 678", ["12345", "678"]),
+        ("被保険者証 記号 12345 番号 678 保険者番号 06123456", ["12345", "678", "06123456"]),
+        ("保険証 記号・番号 12345・678", ["12345", "678"]),
+        ("保険証 記号/番号 12345/678", ["12345", "678"]),
+        ("被保険者記号 12345 被保険者番号 678", ["12345", "678"]),
+        ("保険証 記号＝12345 番号＝678", ["12345", "678"]),
+    ],
+)
+def test_insurance_split_symbol_and_number(text, values):
+    """記号と番号を分けて書いた保険証は、記号と番号を別々の値で拾う（あいだの「番号」の語は値に入れない）。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "health_insurance"]
+    assert [h.value for h in hits] == values
+    assert all(t[h.start : h.end] == h.value and h.confidence.name == "MEDIUM" for h in hits)
+    assert [h.rule for h in hits[:2]] == ["保険証の記号（番号と分けた形）", "保険証の番号（記号と分けた形）"]
+
+
+def test_insurance_split_short_values_fully_masked():
+    """英数字4字以下の短い記号・番号は、レポートで1字も残さず伏せる（末尾2字を残すと全部見える）。"""
+    assert mask_value("health_insurance", "03") == "**"
+    assert mask_value("health_insurance", "1-2") == "*-*"
+    assert mask_value("health_insurance", "12345") == "***45"
+    assert mask_value("health_insurance", "06123456") == "****3456"
+
+
+def test_insurance_split_not_counted_twice_with_yucho():
+    """ゆうちょの記号番号は口座として数え、保険証の値として二重に出さない。"""
+    types = [h.pii_type for h in detect(normalize("保険証のコピーと、ゆうちょ 記号 10120 番号 12345671"))]
+    assert "health_insurance" not in types
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "被保険者証 記号 なし 番号 12",  # 記号に数字が無い
+        "保険証を持参。記号と番号は不要",
+        "保険証\n記号 12 番号 3",  # 行をまたがない
+        "保険証 記号 2024年 番号 1",  # 記号の後ろが番号の語でない
+        "記号 12345 番号 678",  # 保険証の語が無い
+        "保険証の記載方法の詳しい説明は別紙をご覧ください。図の記号 1 番号 2",  # 保険証の語から 20 字より先
+        "保険証の使い方: 記号 1 番号 2 の図を参照",  # 合わせて英数字4字未満
+        "保険証 記号 v 番号 2345",  # 記号に数字が無い
+        "保険証の写しを添付、振込先 記号 12345 番号 678",  # 口座の語
+        "保険証の写しを添付。記号 12345 番号 678",  # 文が切れる
+        "保険証．記号 12345 番号 678",  # 全角の句点も NFKC で「.」になって文が切れる
+        "保険証と通帳 記号 12345 番号 678",
+        "保険証 記号 11110 番号 1234567",  # ゆうちょの記号番号の形
+    ],
+)
+def test_insurance_split_not_found(text):
+    assert "health_insurance" not in types_of(text)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "z@FlaxRobertaPreLayerNormLayerCollection.setup.",  # 実在しない TLD（Python の識別子）

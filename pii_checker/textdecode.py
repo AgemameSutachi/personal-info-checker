@@ -10,8 +10,16 @@ import re
 from collections import Counter
 from typing import Iterator
 
+# 一-鿿 の外で並びの文字に入れる漢字。「山﨑」の「﨑」（U+FA11）・「𠮷田」の「𠮷」で並びが切れないように入れる
+# （検出は detectors.fold_variants が寄せて探す）。入れるのは、互換漢字の区画のうち NFKC でも変わらない統合漢字の12字・
+# 姓の寄せの表（detectors.VARIANT_FOLD）にある拡張A の「㟢」・拡張B〜H（U+20000〜323AF）。拡張A と互換漢字の区画の
+# 全部を入れると、バイナリを2バイトずつ読んだ乱れた漢字の並びがつながり、実ファイル（System32 と Program Files の
+# 4,000 件）で「名前」の誤検出が 248 件増えた（9割が拡張A の字・残りが12字以外の互換漢字）。拡張B 以降はサロゲートの
+# 対でしか出ないので、同じ 4,000 件で誤検出は増えなかった。ビッグエンディアンの読みは12字だけ（RE_GOOD_RUN_BE）
+_COMPAT_KANJI = "﨎﨏﨑﨓﨔﨟﨡﨣﨤﨧﨨﨩"
+_EXTRA_KANJI = rf"{_COMPAT_KANJI}㟢\U00020000-\U000323af"
 # 生データ走査で「文字として意味のある並び」とみなす文字
-_GOOD = r"0-9A-Za-z　-ヿ一-鿿！-ﾟ@._%+\-:/()（）〒・、。 "
+_GOOD = rf"0-9A-Za-z　-ヿ一-鿿{_EXTRA_KANJI}！-ﾟ@._%+\-:/()（）〒・、。 "
 RE_GOOD_RUN = re.compile(rf"[{_GOOD}]{{4,}}")
 RE_HAS_SIGNAL = re.compile(r"[0-9@぀-ヿ一-鿿]")
 # BOM も ASCII の間の 0x00 も無い UTF-16 の見分け（utf16_without_bom）で見る長さ・文字の数・割合
@@ -143,7 +151,13 @@ def entropy(sample: bytes) -> float:
     return -sum(c / n * math.log2(c / n) for c in counts.values())
 
 
-_RE_BE_JA = re.compile(r"[ぁ-ヺ一-鿿]")
+# 互換漢字の12字も字の種類（_be_char_kind）を見る（cp932 にあるので 2）
+_RE_BE_JA = re.compile(rf"[ぁ-ヺ一-鿿{_COMPAT_KANJI}]")
+# ビッグエンディアンの読みの並び。cp932 に無い字（𠮷・㟢）は _be_char_kind が 0 で並びごと落とすので、
+# 足さずに区切りのままにする（足すと「𠮷田太郎 東京都…」の住所まで捨てる）
+RE_GOOD_RUN_BE = re.compile(rf"[{_GOOD.replace(_EXTRA_KANJI, _COMPAT_KANJI)}]{{4,}}")
+# 互換漢字を含む並びが通らないときに、互換漢字で切った部分（前と同じ並び）を等級づけし直す
+_RE_NOT_COMPAT = re.compile(rf"[^{_COMPAT_KANJI}]+")
 # ビッグエンディアンの読みで拾う並びの条件（_be_grade）
 BE_MIN_REAL_CHARS = 2
 BE_MIN_REAL_RATIO = 0.2
@@ -215,10 +229,15 @@ def _be_runs(text: str, min_len: int) -> Iterator[str]:
     本物の文書なら名前のそばに、かなか第1水準だけの並び（住所・見出し・ほかの行の名前）がある。
     近さで絞ると同じ 4,000 件で誤検出 0 件（前後 64・256・1,024 字のどれでも 0 件）。
     近さは前後の空白を含めた並びの端から測る（空白の分だけ緩い）。
+    「山﨑」の「﨑」のような互換漢字を含む並びが 1 にならないときは、互換漢字で切った部分も等級づけする
+    （「山﨑太郎 東京都…」の「太郎 東京都…」は、互換漢字で並びが切れていたときと同じく拾う）。
+    切った部分は元の並びの近さの判定には使わない（自分の一部で自分を通さない）。元の並びが近さで通れば
+    切った部分は出さない（同じ住所を二重に数えない）。
     """
     good: list[tuple[int, int]] = []
-    near: list[tuple[int, int, str]] = []
-    for m in RE_GOOD_RUN.finditer(text):
+    # (始まり, 終わり, 並び, 切った部分 [(始まり, 終わり, 部分, 等級)])。切った部分は元の並びが通らなかったときだけ出す
+    near: list[tuple[int, int, str, list[tuple[int, int, str, int]]]] = []
+    for m in RE_GOOD_RUN_BE.finditer(text):
         s = m.group(0).strip()
         if len(s) < min_len:
             continue
@@ -226,16 +245,44 @@ def _be_runs(text: str, min_len: int) -> Iterator[str]:
         if g == 1:
             good.append((m.start(), m.end()))
             yield s
-        elif g == 2:
-            near.append((m.start(), m.end(), s))
+            continue
+        pieces: list[tuple[int, int, str, int]] = []
+        if any(c in _COMPAT_KANJI for c in s):
+            for p in _RE_NOT_COMPAT.finditer(m.group(0)):
+                ps = p.group(0).strip()
+                pg = _be_grade(ps) if len(ps) >= min_len else 0
+                if pg:
+                    pieces.append((m.start() + p.start(), m.start() + p.end(), ps, pg))
+                    if pg == 1:
+                        good.append(pieces[-1][:2])
+        if g == 2:
+            near.append((m.start(), m.end(), s, pieces))
+            continue
+        for pst, pen, ps, pg in pieces:
+            if pg == 1:
+                yield ps
+            else:
+                near.append((pst, pen, ps, []))
     if not near or not good:
         return
     starts = [g[0] for g in good]
-    for st, en, s in near:
-        # 並びは重ならないので終わりも昇順。始まりが en + BE_NEAR_CHARS 以下の最後の並びの終わりだけ見ればよい
+
+    def is_near(st: int, en: int) -> bool:
+        # 並びは重ならないので終わりも昇順。始まりが en + BE_NEAR_CHARS 以下の最後の並びが後ろにあればそれで通る。
+        # 並びの中（切った部分）なら、始まりが st より前の最後の並びの終わりを見る
         i = bisect.bisect_right(starts, en + BE_NEAR_CHARS)
-        if i and good[i - 1][1] >= st - BE_NEAR_CHARS:
+        if i and starts[i - 1] > en:
+            return True
+        j = bisect.bisect_left(starts, st) - 1
+        return j >= 0 and good[j][1] >= st - BE_NEAR_CHARS
+
+    for st, en, s, pieces in near:
+        if is_near(st, en):
             yield s
+            continue
+        for pst, pen, ps, pg in pieces:
+            if pg == 1 or is_near(pst, pen):
+                yield ps
 
 
 def iter_strings(data: bytes, min_len: int = 4, big_endian: bool = False) -> Iterator[str]:

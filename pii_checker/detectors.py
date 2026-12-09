@@ -598,7 +598,7 @@ VARIANT_FOLD = {
 # 上の表に無い、漢字の文字クラス（一-龥）の外の漢字（拡張A・U+9FA6 以降・互換漢字のうち NFKC で残る12字・拡張B 以降）は、
 # どの規則の語にも無い漢字1字に置き換えて「漢字の1字」として数える（名の「𠀋」など）。値は元の字で返す
 _KANJI_STANDIN = "丨"
-_RE_VARIANT = re.compile("[" + "".join(VARIANT_FOLD) + "㐀-䶿龦-鿿豈-﫿\U00020000-\U0003134f]")
+_RE_VARIANT = re.compile("[" + "".join(VARIANT_FOLD) + "㐀-䶿龦-鿿豈-﫿\U00020000-\U000323af]")
 
 
 def _fold_one(m: re.Match) -> str:

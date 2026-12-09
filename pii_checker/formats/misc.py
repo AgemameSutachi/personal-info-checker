@@ -1728,16 +1728,56 @@ _WIN_ERROR = re.compile(r"\[WinError -?\d+\][^\n]*")
 
 
 def _open_heif_with_pillow(data: bytes):
-    """pillow-heif（任意の追加。入れると Windows の拡張が無い PC でも HEIC を読める）で開く。入っていなければ None。"""
+    """pillow-heif（任意の追加。入れると Windows の拡張が無い PC でも HEIC を読める）か、Pillow 自身の AVIF の部品で開く。
+
+    開ける部品が無ければ None。AVIF は pillow-heif が無くても Pillow が開ける（配布版の exe にも入っている）。
+    どちらで開いたかは、返した画像の format（Pillow 自身なら "AVIF"）で分かる。
+    """
+    from PIL import Image, UnidentifiedImageError, features
+
     try:
         import pillow_heif
     except (ImportError, OSError):  # 入っていない・中の DLL を読み込めない
+        pillow_heif = None
+    try:
+        formats = ["AVIF"] if features.check_module("avif") else []
+    except ValueError:  # Pillow 11.2 より前（AVIF の部品を知らない）
+        formats = []
+    if pillow_heif is not None:
+        pillow_heif.register_heif_opener()
+        formats.append("HEIF")  # HEIC の箱（mif1）は Pillow の AVIF の部品が断ってから、こちらで開く
+    if not formats:
         return None
-    from PIL import Image
-
-    pillow_heif.register_heif_opener()
-    img = Image.open(io.BytesIO(data))
+    try:
+        img = Image.open(io.BytesIO(data), formats=formats)
+    except UnidentifiedImageError:
+        if "AVIF" in formats and _ftyp_brands(data) & {b"avif", b"avis"}:
+            # AVIF の印があるのに Pillow の AVIF の部品が断った（途中で切れている・作りが壊れている）。
+            # 「開ける部品が無い」（None）にすると拡張の入れ方を案内してしまうので、壊れている側へ回す
+            raise ValueError("AVIF の作りを読めない（途中で切れているか壊れている）") from None
+        if pillow_heif is None:  # pillow-heif が無く、AVIF でもない（HEIC）
+            return None
+        raise
     img.load()
+    return img
+
+
+def _ftyp_brands(data: bytes) -> set[bytes]:
+    """先頭の ftyp の箱の主の銘柄と互換の銘柄。ftyp が無ければ空。"""
+    if data[4:8] != b"ftyp":
+        return set()
+    end = min(len(data), int.from_bytes(data[0:4], "big"))
+    return {data[8:12]} | {data[i : i + 4] for i in range(16, end - 3, 4)}
+
+
+def _open_avif_copy_with_pillow(data: bytes):
+    """主の画像の番号を替えた AVIF の写しを Pillow で開く。開けなければ ValueError（Windows の部品と同じ）。"""
+    try:
+        img = _open_heif_with_pillow(data)
+    except Exception as e:  # Pillow の中の失敗（壊れている・未対応の符号化・画素数が大きすぎる）
+        raise ValueError(str(e)) from None
+    if img is None:
+        raise ValueError("Pillow で開けない")
     return img
 
 
@@ -1786,8 +1826,8 @@ def _scan_heif_metadata(blob: Blob, item: ItemResult, col: Collector) -> bool:
 def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:
     """HEIC・AVIF（iPhone の写真など）を OCR で検査する。
 
-    PIL では開けないので、まず Windows の画像の部品（WIC・Windows の HEIF の拡張）で開き、開けなければ
-    pillow-heif（入っていれば）で開く。どちらも開けなければ、入れ方を添えて検査できない項目にする。
+    まず Windows の画像の部品（WIC・Windows の HEIF の拡張）で開き、開けなければ pillow-heif（入っていれば）か、
+    AVIF なら Pillow 自身の部品で開く。どれでも開けなければ、入れ方を添えて検査できない項目にする。
     pillow-heif は必須の依存にしない（配布の wheel が GPLv2 の x265 を含むため、配布版の exe には入れていない）。
     主の画像のほかに単独で見せる画像（連写・画像の集まり）も読む（``heif.read_images``）。Windows の部品は主の画像しか
     開けないので、主の画像の番号（pitm）だけを替えた写しを開く。pillow-heif は画像を順に開ける（seek）。
@@ -1828,10 +1868,10 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
             raise Uncheckable(
                 f"画像（HEIC/AVIF）の画素数が大きすぎるため検査していない。{IMAGE_TOO_LARGE_HINT}（詳細: {pe}）"
             )
-        except Exception as pe:  # pillow-heif の中の失敗（壊れている・未対応の符号化）
+        except Exception as pe:  # pillow-heif・Pillow の AVIF の部品の中の失敗（壊れている・未対応の符号化）
             help_text = f"。{HEIF_HELP}" if no_codec else f"。{IMAGE_BROKEN_HELP}"
             raise Uncheckable(f"画像（HEIC/AVIF）を開けなかった（壊れている可能性。要目視）{help_text}（詳細: {pe}）")
-        how = "pillow-heif"
+        how = "Pillow の AVIF の部品" if getattr(img, "format", None) == "AVIF" else "pillow-heif"
         if img is None:
             if no_codec:
                 raise Uncheckable(
@@ -1841,12 +1881,23 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
                 "画像（HEIC/AVIF）を開けなかった（壊れているか、この PC の Windows では開けない符号化。要目視）。"
                 f"壊れていなければ、{HEIF_HELP}{detail}"
             )
+        if how == "Pillow の AVIF の部品":
+            # Pillow の AVIF の部品は向き（irot・imir）を EXIF の向きに写すだけなので、ほかの部品と同じく向きを直した大きさにする
+            from PIL import ImageOps
+
+            img = ImageOps.exif_transpose(img) or img
     w, h = img.size
     read = 0  # OCR で読んだ画像の数
     if max(w, h) >= ctx.options.min_image_px:
         col.add_lines(ocr.ocr_pil_image(img), location_prefix="OCR ", method="OCR", ocr=True)
         read += 1
-    others, failed, total = _ocr_heif_others(ctx, blob, data, img if how == "pillow-heif" else None, col)
+    if how == "pillow-heif":
+        others, failed, total = _ocr_heif_others(ctx, blob, data, img, col)
+    elif how == "Windows の部品":
+        others, failed, total = _ocr_heif_others(ctx, blob, data, None, col)
+    else:
+        # Pillow 自身の AVIF の部品は主の画像しか開かないので、Windows の部品と同じく主の画像の番号を替えた写しを開く
+        others, failed, total = _ocr_heif_others(ctx, blob, data, None, col, open_copy=_open_avif_copy_with_pillow)
     read += others
     skipped = max(0, total - heif.MAX_OTHER_IMAGES)
     lost = []
@@ -1872,10 +1923,12 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
         )
 
 
-def _ocr_heif_others(ctx: ScanContext, blob: Blob, data: bytes, pil_img, col: Collector) -> tuple[int, int, int]:
+def _ocr_heif_others(
+    ctx: ScanContext, blob: Blob, data: bytes, pil_img, col: Collector, open_copy=None
+) -> tuple[int, int, int]:
     """HEIF の主の画像以外に単独で見せる画像（連写・画像の集まり）を OCR で読む。（読んだ数・開けなかった数・主の画像以外の総数）。
 
-    pil_img は pillow-heif で開いた画像（無ければ Windows の部品で、主の画像の番号だけを替えた写しを開く）。
+    pil_img は pillow-heif で開いた画像（無ければ open_copy（既定は Windows の部品）で、主の画像の番号だけを替えた写しを開く）。
     読むのは ``heif.MAX_OTHER_IMAGES`` 枚まで。小さな画像は読んだ数にも開けなかった数にも数えない。
     作りを読めない HEIF は、前と同じく主の画像だけを読む。
     """
@@ -1901,7 +1954,7 @@ def _ocr_heif_others(ctx: ScanContext, blob: Blob, data: bytes, pil_img, col: Co
             frames = [i for i in range(count) if i != first]
             total = len(frames)
             if images and len(images.others) + images.skipped > total:
-                # 開いた部品が作りより少なく数えた（Pillow 自身の AVIF の部品は 1 枚と数える）。数えなかった画像は
+                # 開いた部品が作りより少なく数えた（主の画像しか数えない部品）。数えなかった画像は
                 # 開けなかった画像にする（黙って抜けないように）
                 total = len(images.others) + images.skipped
                 failed = min(total, heif.MAX_OTHER_IMAGES) - min(len(frames), heif.MAX_OTHER_IMAGES)
@@ -1916,9 +1969,10 @@ def _ocr_heif_others(ctx: ScanContext, blob: Blob, data: bytes, pil_img, col: Co
         return read, failed, total
     if images is None:
         return 0, 0, 0
+    open_copy = open_copy or ocr.open_with_wic
     for n, item_id in enumerate(images.others, start=2):
         try:
-            img = ocr.open_with_wic(heif.with_primary(data, images, item_id))
+            img = open_copy(heif.with_primary(data, images, item_id))
         except (ValueError, heif.HeifError):
             failed += 1
             continue

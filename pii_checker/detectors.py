@@ -573,6 +573,45 @@ def normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", _RE_PREMAP.sub(_premap, text))
 
 
+# 姓に使う異体字・互換漢字 → 姓の一覧（SURNAMES）にある標準の字。どれも1文字を1文字に写すので位置は変わらない。
+# 「﨑」（U+FA11）と「𠮷」（U+20BB7）は NFKC でも標準の字にならず、漢字の文字クラス（一-龥）にも入らないので、
+# 寄せないと「山﨑 太郎様」「宮﨑県宮﨑市…」を1件も拾えない
+VARIANT_FOLD = {
+    "﨑": "崎",
+    "嵜": "崎",
+    "㟢": "崎",
+    "𠮷": "吉",
+    "髙": "高",
+    "槗": "橋",
+    "邊": "辺",
+    "邉": "辺",
+    "齋": "斎",
+    "齊": "斉",
+    "嶋": "島",
+    "嶌": "島",
+    "澤": "沢",
+    "濱": "浜",
+    "濵": "浜",
+    "櫻": "桜",
+    "廣": "広",
+}
+# 上の表に無い、漢字の文字クラス（一-龥）の外の漢字（拡張A・U+9FA6 以降・互換漢字のうち NFKC で残る12字・拡張B 以降）は、
+# どの規則の語にも無い漢字1字に置き換えて「漢字の1字」として数える（名の「𠀋」など）。値は元の字で返す
+_KANJI_STANDIN = "丨"
+_RE_VARIANT = re.compile("[" + "".join(VARIANT_FOLD) + "㐀-䶿龦-鿿豈-﫿\U00020000-\U0003134f]")
+
+
+def _fold_one(m: re.Match) -> str:
+    return VARIANT_FOLD.get(m.group(), _KANJI_STANDIN)
+
+
+def fold_variants(text: str) -> str:
+    """異体字・一-龥 の外の漢字を、検出の規則が扱える字へ1文字ずつ寄せる（長さと位置は変えない）。"""
+    if text.isascii() or not _RE_VARIANT.search(text):  # 日本語の本文で検出の約3%
+        return text
+    return _RE_VARIANT.sub(_fold_one, text)
+
+
 def my_number_is_valid(digits: str) -> bool:
     """マイナンバー（個人番号）12桁の検査数字を確かめる。"""
     if len(digits) != 12 or not digits.isdigit():
@@ -1452,11 +1491,30 @@ def detect(text: str, header: str | None = None) -> list[Hit]:
 
 
 def _detect_uncached(text: str, header: str | None) -> list[Hit]:
-    """detect の本体（覚え書きを通さない）。"""
+    """detect の本体（覚え書きを通さない）。
+
+    異体字を寄せた本文（fold_variants）で探し、値は元の本文の同じ位置の字に戻す（「山﨑 太郎様」は「山崎 太郎様」ではなく元の字で返す）。
+    """
+    original = text
+    text = fold_variants(text)
+    if header is not None:
+        header = fold_variants(header)
     hits = _detect_rust(text, header) if _RUST is not None else None
     if hits is None:
         hits = _detect_py(text, header)
-    return _drop_false_shapes(text, _drop_inside_hash(text, hits)) if hits else hits
+    if hits:
+        hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
+    if text is not original:
+        for h in hits:
+            if text[h.start : h.end] == h.value:
+                h.value = original[h.start : h.end]
+                continue
+            # 位置と値が合わない検出（列見出しの値は空白を除いて位置 0 から返す）は、寄せた本文の中の値の位置で戻す。
+            # 位置より後ろに無ければ寄せた値のまま（別の位置の同じ値を拾わない）
+            i = text.find(h.value, h.start)
+            if i >= 0:
+                h.value = original[i : i + len(h.value)]
+    return hits
 
 
 # カード番号の区切り方として普通の並び（4桁ずつ・最後だけ1〜7桁、Amex の 4-6-5、Diners の 4-6-4）

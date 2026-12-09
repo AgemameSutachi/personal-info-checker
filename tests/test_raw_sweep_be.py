@@ -147,3 +147,71 @@ def test_unknown_binary_reports_level2_name(tmp_path):
     p.write_bytes(_binary_with("渡邊太郎様\n住所：東京都千代田区丸の内9-9-9\n".encode("utf-16-be")))
     item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path))).items[0]
     assert {"name", "address"} <= set(item.finding_counts), item.finding_counts
+
+
+VARIANT_BODY = "山﨑 太郎様\n\U00020bb7田 花子様\n住所：宮﨑県宮﨑市橘通東9-9-9\n"  # 﨑（U+FA11）・𠮷（U+20BB7）
+
+
+@pytest.mark.parametrize("enc", ["utf-16-le", "utf-8"])
+def test_variant_kanji_runs_not_cut(enc):
+    """﨑・𠮷 など 一-鿿 の外の漢字で並びが切れず、氏名・住所が元の字のまま拾える。"""
+    got = set(textdecode.iter_strings(_binary_with(VARIANT_BODY.encode(enc))))
+    assert "山﨑 太郎様" in got, got
+    assert "𠮷田 花子様" in got, got
+    assert "住所：宮﨑県宮﨑市橘通東9-9-9" in got, got
+
+
+def test_variant_kanji_runs_cp932():
+    """cp932 の﨑（NEC 選定の IBM 拡張の 0xED95 と、IBM 拡張の 0xFAB1 のどちらも）が並びに入る（𠮷 は cp932 に無い）。"""
+    body = "山﨑 太郎様\n住所：宮﨑県宮﨑市橘通東9-9-9\n".encode("cp932")
+    assert "﨑".encode("cp932") == b"\xed\x95"
+    for raw in (body, body.replace(b"\xed\x95", b"\xfa\xb1")):
+        got = set(textdecode.iter_strings(_binary_with(raw)))
+        assert "山﨑 太郎様" in got, got
+
+
+def test_variant_kanji_big_endian():
+    """BE の読みでは、cp932 にある﨑は第2水準と同じ扱い（近くに第1水準だけの並びがあれば拾う）。
+    cp932 に無い𠮷を含む並びは、乱れた並びと見分けられないので拾わない（限界）。"""
+    got = _be_strings("山﨑太郎様\n住所：東京都千代田区丸の内9-9-9\n")
+    assert "山﨑太郎様" in got, got
+    assert "山﨑太郎様" not in _be_strings("山﨑太郎様")
+    assert "\U00020bb7田太郎様" not in _be_strings("\U00020bb7田太郎様\n住所：東京都千代田区丸の内9-9-9\n")
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            "氏名：\U00020bb7田太郎 電話：03-1234-5678 住所：東京都千代田区丸の内9-9-9",
+            "田太郎 電話：03-1234-5678 住所：東京都千代田区丸の内9-9-9",
+        ),
+        ("㟢田太郎 東京都千代田区丸の内9-9-9 電話03-1234-5678", "田太郎 東京都千代田区丸の内9-9-9 電話03-1234-5678"),
+        ("山﨑太郎 東京都千代田区丸の内9-9-9", "太郎 東京都千代田区丸の内9-9-9"),
+        ("住所：宮﨑県宮﨑市橘通東9-9-9", "市橘通東9-9-9"),
+    ],
+)
+def test_variant_kanji_big_endian_keeps_rest_of_line(body, expected):
+    """BE の読みで﨑・𠮷・㟢 を含む並びが通らなくても、その字の後ろの住所・電話は前と同じく拾う。"""
+    got = _be_strings(body)
+    assert expected in got, got
+
+
+def test_variant_kanji_big_endian_not_counted_twice(tmp_path):
+    """BE で﨑を含む並びが近さで通ったら、﨑で切った部分は出さない（同じ住所を二重に数えない）。"""
+    body = "山田花子様\n山﨑太郎 東京都千代田区丸の内9-9-9\n"
+    got = _be_strings(body)
+    assert "山﨑太郎 東京都千代田区丸の内9-9-9" in got, got
+    assert "太郎 東京都千代田区丸の内9-9-9" not in got, got
+    p = tmp_path / "record.xdt"
+    p.write_bytes(_binary_with(body.encode("utf-16-be")))
+    item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path))).items[0]
+    assert item.finding_counts.get("address") == 1, item.finding_counts
+
+
+def test_unknown_binary_reports_variant_kanji(tmp_path):
+    p = tmp_path / "record.xdt"
+    p.write_bytes(_binary_with(VARIANT_BODY.encode("utf-16-le")))
+    item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path))).items[0]
+    assert item.finding_counts.get("name", 0) >= 2, item.finding_counts
+    assert "address" in item.finding_counts, item.finding_counts

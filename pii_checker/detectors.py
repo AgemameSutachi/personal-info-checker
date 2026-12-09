@@ -207,12 +207,18 @@ RE_ADDRESS = re.compile(
 # （Rust 版も同じ式なので、式は変えずに _detect_plain の後段で伸ばす）。漢数字は単位つきのときだけ
 # （「一丁目の三人」を伸ばさない）。単位の無い数は「番」「番地」の直後の3桁までで、年月日・時刻・金額・人数が
 # 続かないものだけ（「号2024年入居」「番2024-04-01」「番地09012345678」「番12:00集合」「番3人」を伸ばさない）。
-# 「番目」「番線」は番地ではない。「2番地の3」「2番地ノ3」の枝番も同じ条件で伸ばす
+# 「番目」「番線」は番地ではない。「2番地の3」「2番地ノ3」の枝番も同じ条件で伸ばす。数の直後の「の数」
+# （「1丁目2の3」「1-2の3」）と、丁目の後ろの漢数字を「の」でつないだもの（「一丁目二の三」）も伸ばす
 _ADDR_UNIT = "(?:丁目|番地|番(?![目線])|号)"
 _ADDR_SEP = H[1:-1].replace("\\", "")  # 番地の区切りのハイフンの仲間（値の終わりから落とす字）
+# 「の数」の後ろが量・回数・建物の中の位置（「の1か月」「の1つ目」「の2階」「の5番出口」）なら伸ばさない。
+# 「から」は伸ばす（「1-2の3から徒歩5分」）
+_ADDR_TAIL_NOT_AFTER = r"(?![0-9年月日時分秒円人件名歳才回点位版条項章節つヶヵ箇百千万倍階棟番号%％:/.,，]|か(?!ら))"
 RE_ADDRESS_TAIL = re.compile(
     rf"{_ADDR_UNIT}?(?:{H}[0-9]{{1,4}}(?![0-9])|[0-9]+{_ADDR_UNIT}|[一二三四五六七八九十〇]+{_ADDR_UNIT}"
-    rf"|(?:(?<=番)|(?<=番地)|(?<=番地)[のノ])[0-9]{{1,3}}(?![0-9年月日時分円人:/.]))*"
+    rf"|(?:(?<=番)|(?<=番地)|(?:(?<=番地)|(?<=[0-9]))[のノ])[0-9]{{1,3}}{_ADDR_TAIL_NOT_AFTER}"
+    rf"|(?<=丁目)[一二三四五六七八九十]{{1,3}}(?:[のノ][一二三四五六七八九十〇]{{1,3}}){{1,2}}"
+    rf"(?![一二三四五六七八九十〇])(?![年月日時分秒円人件名歳才回点位版条項章節つヶヵ箇百千万倍階棟番号]|か(?!ら)))*"
 )
 # 「四番町」「一番町」「二番丁」は町名なので、ADDR_TAIL の「番」で止まった値（「…四番」）を、町名のすぐ後ろから
 # 始まる番地の終わりまで伸ばす（Rust 版も同じ式で止まるので、_extend_address_tails で両方の経路の後に）。
@@ -250,6 +256,32 @@ RE_ADDRESS_SPACED = re.compile(
     rf"|(?>[1-9][0-9]{{0,3}}(?:{H}[0-9]{{1,4}}){{1,2}}){_ADDR_SPACE_NUM_END}))"
 )
 ADDRESS_SPACED_RULE = "都道府県＋市区町村＋番地（町名と番地のあいだに空白）"
+# 番地を「の」でつないだ書き方（「丸の内1の2の3」「丸の内一の二の三」）と、漢数字をダッシュ・長音でつないだ書き方
+# （「丸の内一ー二ー三」「丸の内一-二-三」）。RE_ADDRESS の番地は丁目・番・号か「数-数」なので拾えない（Rust 版にも
+# 無く、_detect_plain で両方の経路の後に足す）。数は3つか4つ（部屋番号）並んだものだけ（「港区の1の2」のような
+# 2つは番地と決めない・5つ以上は番地でない数の並び）。町名は空白つきの住所と同じ決まり（_ADDR_SPACE_TOWN・
+# _ADDR_SPACE_NOT_TOWN）に、条文・図表の語（「港区条例第1の2の3」「港区別表1の2の3」）と「内の」で始まるもの
+# （「港区内の店舗1の2の3」）を外す。後ろに数・単位の続くもの（「1の2の3歳」「一の二の三丁目」「1の2の3条」）は外す
+_ADDR_KAN = "[一二三四五六七八九十〇]{1,4}"
+_ADDR_KAN_SEP = rf"[のノ{H[1:-1]}]"
+_ADDR_NUM_END = (
+    r"(?![0-9一二三四五六七八九十〇]|[歳才名人件円万度代時月日年分秒版回点位条項章節%％丁番号]|[.:][0-9]"
+    rf"|{_ADDR_KAN_SEP}[0-9一二三四五六七八九十〇])"
+)
+_ADDR_LINKED_NOT_TOWN = r"内の|条例|規則|様式|別表|別紙|図|表|資料|第"
+RE_ADDRESS_LINKED = re.compile(
+    rf"(?:{PREFECTURES})\s?[^\s、。,，「」()（）の]{{1,20}}?[市区町村郡](?:\s(?=(?!第)[一-龥々ぁ-んァ-ヶー]))?"
+    rf"(?!{_ADDR_SPACE_NOT_TOWN}|{_ADDR_LINKED_NOT_TOWN}){_ADDR_SPACE_TOWN}"
+    # 町名の末尾が文書・条文・設問・部屋の字（「港区報告書」「港区要綱」「港区附則」「港区問」「港区会議室」）、
+    # 片仮名の語の終わりに多い「ン」「ル」（「ガイドライン」「マニュアル」）、漢数字・長音（「三田ー一ー二」の頭の数を
+    # 町名に吸い込んで5つ以上の並びを番地と読まない）のものは外す
+    rf"(?<![第表図書画綱示則問録添室挙策針案領項程知申達次告算計答報願情票考価ンル一二三四五六七八九十〇ー])"
+    rf"(?<!資料)(?<!様式)(?<!別表)(?<!別紙)(?<!条例)(?<!規則)(?<!会議)"
+    rf"(?:(?<![0-9])[1-9][0-9]{{0,3}}(?:[のノ][1-9][0-9]{{0,3}}){{2,3}}"
+    rf"|(?<![一二三四五六七八九十〇]){_ADDR_KAN}(?:{_ADDR_KAN_SEP}{_ADDR_KAN}){{2,3}}){_ADDR_NUM_END}"
+)
+# 前置きの判定（「数の数」の形が本文にあるか）は式そのものより重かったので置かない（2026-12-09 に実測）
+ADDRESS_LINKED_RULE = "都道府県＋市区町村＋番地（番地を「の」・ダッシュでつないだ形）"
 RE_ADDRESS_NO_PREF = re.compile(
     rf"(?<![一-龥])[一-龥]{{1,5}}[市区][一-龥ぁ-んァ-ヶー]{{1,10}}(?:[0-9]+{H}[0-9]+(?:{H}[0-9]+)?|{NUM}丁目(?:{NUM}番地?)?(?:{NUM}号)?[0-9\-]*|{NUM}番地)"
 )
@@ -2078,11 +2110,22 @@ def _address_spaced_hits(text: str, header: str | None, hits: list[Hit]) -> list
     氏名は、住所の途中から始まるもの（「港区 山田太郎様 1-2-3」）だけを重なりとみる。住所の頭から始まる氏名
     （「宛先: 東京都千代田区丸」）は見出し語が住所まで取ったもので、_drop_false_shapes が外す。
     足した検出は、ほかの住所と同じく近くの語で施設の所在地・人の手がかり待ちに分ける（_classify_addresses）。
+    番地を「の」・ダッシュでつないだ住所（RE_ADDRESS_LINKED）も同じ決まりで足す。
     """
     found = []
     replaced = set()
     starts = None
-    for m in RE_ADDRESS_SPACED.finditer(text):
+    matches = [(m, ADDRESS_SPACED_RULE) for m in RE_ADDRESS_SPACED.finditer(text)]
+    matches += [(m, ADDRESS_LINKED_RULE) for m in RE_ADDRESS_LINKED.finditer(text)]
+    f_starts = None
+    for m, rule in matches:
+        if rule is ADDRESS_LINKED_RULE and found:
+            # 2つの式が同じ所を拾ったら空白つきの式のものだけ（空白つきの検出は始まりの順に並び、互いに重ならない）
+            if f_starts is None:
+                f_starts = [f.start for f in found]
+            j = bisect_left(f_starts, m.end())
+            if j and found[j - 1].end > m.start():
+                continue
         if starts is None:
             spans = sorted((h.start, h.end) for h in hits if h.pii_type not in ("name", "address"))
             starts = [s for s, _ in spans]
@@ -2109,7 +2152,7 @@ def _address_spaced_hits(text: str, header: str | None, hits: list[Hit]) -> list
         if any(h.start != s or h.end >= e for h in inner):
             continue
         replaced.update(id(h) for h in inner)
-        found.append(Hit("address", Confidence.MEDIUM, m.group(0), s, e, ADDRESS_SPACED_RULE))
+        found.append(Hit("address", Confidence.MEDIUM, m.group(0), s, e, rule))
     if not found:
         return hits
     prefix = _header_prefix(header)

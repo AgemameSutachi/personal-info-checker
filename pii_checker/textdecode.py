@@ -158,6 +158,7 @@ _RE_BE_JA = re.compile(rf"[ぁ-ヺ一-鿿{_COMPAT_KANJI}]")
 RE_GOOD_RUN_BE = re.compile(rf"[{_GOOD.replace(_EXTRA_KANJI, _COMPAT_KANJI)}]{{4,}}")
 # 互換漢字を含む並びが通らないときに、互換漢字で切った部分（前と同じ並び）を等級づけし直す
 _RE_NOT_COMPAT = re.compile(rf"[^{_COMPAT_KANJI}]+")
+_RE_COMPAT = re.compile(rf"[{_COMPAT_KANJI}]")
 # ビッグエンディアンの読みで拾う並びの条件（_be_grade）
 BE_MIN_REAL_CHARS = 2
 BE_MIN_REAL_RATIO = 0.2
@@ -247,7 +248,7 @@ def _be_runs(text: str, min_len: int) -> Iterator[str]:
             yield s
             continue
         pieces: list[tuple[int, int, str, int]] = []
-        if any(c in _COMPAT_KANJI for c in s):
+        if _RE_COMPAT.search(s):
             for p in _RE_NOT_COMPAT.finditer(m.group(0)):
                 ps = p.group(0).strip()
                 pg = _be_grade(ps) if len(ps) >= min_len else 0

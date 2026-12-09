@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import bisect
 import codecs
+import functools
 import math
 import re
 from collections import Counter
@@ -142,10 +144,12 @@ def entropy(sample: bytes) -> float:
 
 
 _RE_BE_JA = re.compile(r"[ぁ-ヺ一-鿿]")
-# ビッグエンディアンの読みで拾う並びの条件（_be_plausible）
+# ビッグエンディアンの読みで拾う並びの条件（_be_grade）
 BE_MIN_REAL_CHARS = 2
 BE_MIN_REAL_RATIO = 0.2
 BE_MIN_DISTINCT = 2
+# 第2水準などの字を含む並びは、前後この字数の中に第1水準だけで通る並びがあるときだけ拾う（_be_runs）
+BE_NEAR_CHARS = 256
 
 
 def _from_ascii_pair(c: str) -> bool:
@@ -154,32 +158,84 @@ def _from_ascii_pair(c: str) -> bool:
     return 0x20 <= v >> 8 <= 0x7E and 0x20 <= v & 0xFF <= 0x7E
 
 
-def _is_level1(c: str) -> bool:
-    """かなか、JIS 第1水準の漢字（cp932 の 0x889F〜0x9872）か。"""
+@functools.lru_cache(maxsize=65536)
+def _be_char_kind(c: str) -> int:
+    """字の種類。1: かなか JIS 第1水準の漢字（cp932 の 0x889F〜0x9872）。
+    2: 第2水準と NEC・IBM の拡張の漢字（cp932 の 0x989F 以上。「邊」「髙」など）。0: それ以外。"""
     if "ぁ" <= c <= "ヺ":
-        return True
+        return 1
     try:
         b = c.encode("cp932")
     except UnicodeEncodeError:
-        return False
-    return len(b) == 2 and 0x889F <= int.from_bytes(b, "big") <= 0x9872
+        return 0
+    if len(b) != 2:
+        return 0
+    v = int.from_bytes(b, "big")
+    if 0x889F <= v <= 0x9872:
+        return 1
+    return 2 if v >= 0x989F else 0
 
 
-def _be_plausible(s: str) -> bool:
-    """ビッグエンディアンの読みで拾った並びが、日本語の文として本物らしいか。
+def _be_grade(s: str) -> int:
+    """ビッグエンディアンの読みで拾った並びの等級（0: 拾わない・1: 本物らしい・2: 第2水準などを含む）。
 
     バイナリを2バイトずつ読むと、乱れた漢字の並びがいくらでも出る（実ファイル 4,000 件で、条件が緩いと
-    「名前」の誤検出が 146 件）。次のすべてを満たす並びだけ拾う（同じ 4,000 件で誤検出 0 件）。
+    「名前」の誤検出が 146 件）。次のすべてを満たす並びを 1 とする（同じ 4,000 件で誤検出 0 件）。
     - かな漢字のうち、ASCII の2バイトから作れない字が BE_MIN_REAL_CHARS 字以上・BE_MIN_REAL_RATIO 以上
-    - かな漢字が全部、かなか JIS 第1水準の漢字（第2水準の字を含む並びは拾えない）
+    - かな漢字が全部、かなか JIS 第1水準の漢字
     - かな漢字の異なる字が BE_MIN_DISTINCT 字以上（同じ字の繰り返しを除く）
+    2つ目だけを第2水準と拡張の漢字にも広げて満たす並びは 2（_be_runs が近さを見て拾うか決める）。
     ASCII だけの並びはここで拾わない（ビッグエンディアンの ASCII は、UTF-16LE を1バイトずらした読みで拾える）。
     """
     ja = _RE_BE_JA.findall(s)
     real = sum(1 for c in ja if not _from_ascii_pair(c))
-    if real < BE_MIN_REAL_CHARS or real < len(ja) * BE_MIN_REAL_RATIO:
-        return False
-    return len(set(ja)) >= BE_MIN_DISTINCT and all(_is_level1(c) for c in ja)
+    if real < BE_MIN_REAL_CHARS or real < len(ja) * BE_MIN_REAL_RATIO or len(set(ja)) < BE_MIN_DISTINCT:
+        return 0
+    grade = 1
+    for c in ja:
+        k = _be_char_kind(c)
+        if not k:
+            return 0
+        grade = max(grade, k)
+    return grade
+
+
+def _be_plausible(s: str, level1_only: bool = True) -> bool:
+    """並びが日本語の文として本物らしいか（_be_grade）。level1_only=False なら第2水準などを含む並びも真。"""
+    g = _be_grade(s)
+    return g == 1 or (g == 2 and not level1_only)
+
+
+def _be_runs(text: str, min_len: int) -> Iterator[str]:
+    """ビッグエンディアンの読みの文から、日本語の文として本物らしい並びを拾う。
+
+    第2水準の字（「渡邊」の「邊」など）を含む並びは、前後 BE_NEAR_CHARS 字の中に第1水準だけで通る並びが
+    あるときだけ拾う。バイナリの乱れた漢字の並びには第2水準の字がよく混じり、それだけで許すと
+    「園陀縅殿」のような「名前」の誤検出が出る（System32 と Program Files の 4,000 件で1件）。
+    本物の文書なら名前のそばに、かなか第1水準だけの並び（住所・見出し・ほかの行の名前）がある。
+    近さで絞ると同じ 4,000 件で誤検出 0 件（前後 64・256・1,024 字のどれでも 0 件）。
+    近さは前後の空白を含めた並びの端から測る（空白の分だけ緩い）。
+    """
+    good: list[tuple[int, int]] = []
+    near: list[tuple[int, int, str]] = []
+    for m in RE_GOOD_RUN.finditer(text):
+        s = m.group(0).strip()
+        if len(s) < min_len:
+            continue
+        g = _be_grade(s)
+        if g == 1:
+            good.append((m.start(), m.end()))
+            yield s
+        elif g == 2:
+            near.append((m.start(), m.end(), s))
+    if not near or not good:
+        return
+    starts = [g[0] for g in good]
+    for st, en, s in near:
+        # 並びは重ならないので終わりも昇順。始まりが en + BE_NEAR_CHARS 以下の最後の並びの終わりだけ見ればよい
+        i = bisect.bisect_right(starts, en + BE_NEAR_CHARS)
+        if i and good[i - 1][1] >= st - BE_NEAR_CHARS:
+            yield s
 
 
 def iter_strings(data: bytes, min_len: int = 4, big_endian: bool = False) -> Iterator[str]:
@@ -187,7 +243,7 @@ def iter_strings(data: bytes, min_len: int = 4, big_endian: bool = False) -> Ite
 
     Access・Excel97・Word97・一太郎などは本文を UTF-16LE か cp932 で持つため、
     構造が読めない形式や削除済み領域の残留もこれで拾える。
-    big_endian=True なら UTF-16BE の両位相も読み、日本語の文として本物らしい並び（_be_plausible）だけ足す
+    big_endian=True なら UTF-16BE の両位相も読み、日本語の文として本物らしい並び（_be_runs）だけ足す
     （約 14MB/秒と重いので、形式不明のファイルの読み方だけで使う）。
     """
     if not data:
@@ -212,9 +268,8 @@ def iter_strings(data: bytes, min_len: int = 4, big_endian: bool = False) -> Ite
     if not big_endian:
         return
     for text in (data.decode("utf-16-be", errors="replace"), data[1:].decode("utf-16-be", errors="replace")):
-        for m in RE_GOOD_RUN.finditer(text):
-            s = m.group(0).strip()
-            if len(s) < min_len or s in seen or not _be_plausible(s):
+        for s in _be_runs(text, min_len):
+            if s in seen:
                 continue
             seen.add(s)
             yield s

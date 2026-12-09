@@ -20,7 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pii_checker import remedy_write  # noqa: E402
-from pii_checker.detectors import detect, normalize  # noqa: E402
+from pii_checker.detectors import Confidence, detect, normalize  # noqa: E402
 from pii_checker.remedy_write import DummyMaker  # noqa: E402
 
 
@@ -207,6 +207,117 @@ def test_address_dummy_covers_ban_and_go():
     assert spans
     out = remedy_write.replace_spans(text, spans, DummyMaker("fixed"))
     assert out == "送り先：＊＊＊の山田様"
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # 町名と番地のあいだに空白を置く書き方は、住所の式が空白を越えず0件だった
+        ("住所: 東京都千代田区丸の内 1-2-3", "東京都千代田区丸の内 1-2-3"),
+        ("東京都千代田区丸の内 1-2-3 丸の内ビル5F", "東京都千代田区丸の内 1-2-3"),
+        ("東京都千代田区丸の内　１－２－３", "東京都千代田区丸の内 1-2-3"),
+        ("東京都千代田区 丸の内 1-2-3", "東京都千代田区 丸の内 1-2-3"),
+        ("神奈川県横浜市西区みなとみらい 2-3-1", "神奈川県横浜市西区みなとみらい 2-3-1"),
+        ("埼玉県さいたま市浦和区高砂 3-15-1", "埼玉県さいたま市浦和区高砂 3-15-1"),
+        ("北海道札幌市中央区北一条西 2-1", "北海道札幌市中央区北一条西 2-1"),
+        ("東京都千代田区丸の内  1-2-3", "東京都千代田区丸の内  1-2-3"),  # 空白2つ
+        ("東京都八王子市 みなみ野 1-2-3", "東京都八王子市 みなみ野 1-2-3"),
+        ("東京都練馬区ひばりが丘 1-2-3", "東京都練馬区ひばりが丘 1-2-3"),
+        ("長野県北佐久郡軽井沢町大字軽井沢 1323", "長野県北佐久郡軽井沢町大字軽井沢 1323"),
+        # 見出し語の後ろでも住所は残る（見出し語が住所の頭まで取った氏名は外れる）
+        ("宛先: 東京都千代田区丸の内 1-2-3 山田太郎", "東京都千代田区丸の内 1-2-3"),
+        ("氏名: 山田太郎 東京都千代田区丸の内 1-2-3", "東京都千代田区丸の内 1-2-3"),
+        ("東京都港区 山田太郎様方 1-2-3", "東京都港区 山田太郎様方 1-2-3"),
+        # 「十番」を番地と読んで町名の途中で止まった住所は、空白の後ろの番地まで取った値に置き換える
+        ("東京都港区麻布十番 1-2-3", "東京都港区麻布十番 1-2-3"),
+        ("東京都千代田区丸の内 1-2-3号室", "東京都千代田区丸の内 1-2-3号"),
+        # 丁目・番の後ろは前の直しと同じく伸ばす
+        ("東京都千代田区丸の内 一丁目2番3号", "東京都千代田区丸の内 一丁目2番3号"),
+        ("東京都新宿区西新宿 2丁目8-1", "東京都新宿区西新宿 2丁目8-1"),
+        ("東京都千代田区丸の内 5番地", "東京都千代田区丸の内 5番地"),
+        # 後ろの電話は別の1件
+        ("東京都千代田区丸の内 1-2-3 03-1234-5678", "東京都千代田区丸の内 1-2-3"),
+        # 空白の無い形は前と同じ式で拾う
+        ("東京都千代田区丸の内1-2-3", "東京都千代田区丸の内1-2-3"),
+    ],
+)
+def test_address_with_space_before_banchi(text, value):
+    assert found(text)["address"][1] == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "東京都千代田区丸の内 03-1234-5678",  # 電話
+        "東京都千代田区丸の内 2024-12-01 開催",  # 日付
+        "東京都千代田区丸の内 2番目",
+        "東京都港区の会議室 3-1",
+        "東京都港区で 10-15名",
+        "東京都港区まででした 1-2",
+        "東京都港区の町内会 3-1",
+        "大阪府の市場調査 2-3",
+        "東京都内の市区町村 1-2",
+        "京都府京都市 平成 3-4",
+        "東京都港区 第3会議室 1-2",
+        "東京都港区役所 1-2",
+        "東京都港区 資料 2-3",
+        "東京都港区 期間 2023-2024",
+        "東京都港区 背番号 10番",
+        "東京都港区 年齢 20-30",
+        "東京都港区 芝公園 105-0011",  # 郵便番号の形
+        "東京都港区 ありがとう 1-2",
+        "東京都港区 山田太郎様 1-2-3",  # 氏名は別の1件
+        # 数の後ろに単位が続くのは範囲・量
+        "東京都港区 男性 20-29歳",
+        "東京都港区 参加者 10-20名",
+        "東京都港区 売上 100-200万円",
+        "東京都港区 会場 10-12時",
+        "長野県北佐久郡軽井沢町大字軽井沢 2024年",
+        "長野県北佐久郡軽井沢町大字軽井沢 100人",
+        # 町名の末尾が番号・年代の語
+        "東京都港区 電話番号 1-234",
+        "東京都港区 整理番号 12-345",
+        "東京都港区 年代 20-30",
+        # 3つ組でも単位が続けば範囲・時刻（式が「10-20」まで戻って単位の歯止めを抜けない）
+        "東京都港区 調査 10-20-30代",
+        "東京都港区赤坂 1-2-3:00",
+        "長野県北佐久郡軽井沢町大字軽井沢 1323-1年",
+        "東京都港区 版 1-2",
+        "東京都港区ご担当 12-34",
+    ],
+)
+def test_space_before_number_is_not_address(text):
+    assert "address" not in found(text)
+
+
+@pytest.mark.parametrize(
+    "text, conf, needs_person",
+    [
+        # 空白の無い住所と同じく、施設の語の後ろは所在地（低）・手がかりが無ければ人の手がかり待ち
+        ("ABC病院 東京都千代田区丸の内 1-2-3", Confidence.LOW, False),
+        ("本社 東京都港区麻布十番 1-2-3", Confidence.LOW, False),
+        ("東京都千代田区丸の内 1-2-3", Confidence.MEDIUM, True),
+        ("自宅 東京都千代田区丸の内 1-2-3", Confidence.MEDIUM, False),
+    ],
+)
+def test_spaced_address_is_classified_like_others(text, conf, needs_person):
+    (h,) = [h for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert (h.confidence, h.needs_person) == (conf, needs_person)
+
+
+def test_spaced_address_keeps_header_value():
+    """「住所」の列の値は、列見出しで拾った検出（人の手がかり待ち）のまま残す。"""
+    hits = [h for h in detect(normalize("東京都千代田区丸の内 1-2-3"), header="住所") if h.pii_type == "address"]
+    assert len(hits) == 1 and hits[0].rule.startswith("列見出し")
+
+
+def test_many_spaced_addresses_stay_fast():
+    """空白で区切った住所と空白の無い住所が何千行も混じる本文で、件数の二乗で遅くならない。"""
+    text = "\n".join(["東京都千代田区丸の内 1-2-3", "東京都港区三田1-2-3"] * 4000)
+    t0 = time.perf_counter()
+    values = [h.value for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert time.perf_counter() - t0 < 2.0
+    assert len(values) == 8000
 
 
 @pytest.mark.parametrize(

@@ -202,6 +202,18 @@ RE_ADDRESS = re.compile(
     rf"(?:{PREFECTURES})\s?[^\s、。,，「」()（）]{{1,20}}?[市区町村郡](?:\s(?=(?!第)[一-龥々ぁ-んァ-ヶー]))?"
     rf"[^\s、。,，「」()（）]{{0,25}}?{ADDR_TAIL}(?:{H}?[0-9]+)*"
 )
+# 住所の値の直後に続く番地（「一丁目2」で止まった後ろの「番3号」「番地3」「二番三号」「-401」）。
+# RE_ADDRESS は最初の丁目・番・号で止まり、後ろは「-数」しか伸ばさないので、検出の後でここまで値を伸ばす
+# （Rust 版も同じ式なので、式は変えずに _detect_plain の後段で伸ばす）。漢数字は単位つきのときだけ
+# （「一丁目の三人」を伸ばさない）。単位の無い数は「番」「番地」の直後の3桁までで、年月日・時刻・金額・人数が
+# 続かないものだけ（「号2024年入居」「番2024-04-01」「番地09012345678」「番12:00集合」「番3人」を伸ばさない）。
+# 「番目」「番線」は番地ではない
+_ADDR_UNIT = "(?:丁目|番地|番(?![目線])|号)"
+_ADDR_SEP = H[1:-1].replace("\\", "")  # 番地の区切りのハイフンの仲間（値の終わりから落とす字）
+RE_ADDRESS_TAIL = re.compile(
+    rf"{_ADDR_UNIT}?(?:{H}[0-9]{{1,4}}(?![0-9])|[0-9]+{_ADDR_UNIT}|[一二三四五六七八九十〇]+{_ADDR_UNIT}"
+    rf"|(?:(?<=番)|(?<=番地))[0-9]{{1,3}}(?![0-9年月日時分円人:/.]))*"
+)
 RE_ADDRESS_NO_PREF = re.compile(
     rf"(?<![一-龥])[一-龥]{{1,5}}[市区][一-龥ぁ-んァ-ヶー]{{1,10}}(?:[0-9]+{H}[0-9]+(?:{H}[0-9]+)?|{NUM}丁目(?:{NUM}番地?)?(?:{NUM}号)?[0-9\-]*|{NUM}番地)"
 )
@@ -1674,6 +1686,7 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
             hits = _dedupe(hits + at_hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
+        _extend_address_tails(text, hits)
     if text is not original:
         for h in hits:
             if text[h.start : h.end] == h.value:
@@ -1685,6 +1698,37 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
             if i >= 0:
                 h.value = original[i : i + len(h.value)]
     return hits
+
+
+def _extend_address_tails(text: str, hits: list[Hit]) -> None:
+    """住所の値を、直後に続く番地（RE_ADDRESS_TAIL）の終わりまで伸ばす。
+
+    誤った形を落とした後で伸ばす（「文字コード1番」を伸ばした値で番地ありと読まない）。
+    値と位置の切り出しが合わない検出（列見出しの値）は伸ばさない。伸ばした先に別の種類の検出があれば
+    その手前まで（「2番地03-1234-5678」は「2番地」まで・電話は別の1件）。
+    """
+    others = None
+    for h in hits:
+        if h.pii_type != "address" or text[h.start : h.end] != h.value:
+            continue
+        end = RE_ADDRESS_TAIL.match(text, h.end).end()
+        if end == h.end:
+            continue
+        if others is None:
+            others = sorted((o.start, o.end) for o in hits if o.pii_type != "address")
+            o_starts = [s for s, _ in others]
+            o_reach = list(accumulate((e for _, e in others), max))  # i 番目までの終わりの最大
+        k = bisect_left(o_starts, h.end)  # 値の終わりから後ろで始まる別の種類の検出のうち最初のもの
+        if k > 0 and o_reach[k - 1] > h.end:
+            continue  # 値の終わりをまたぐ検出がある
+        if k < len(others) and others[k][0] < end:
+            end = others[k][0]  # その検出の手前まで（区切りの「-」は値に入れない）
+            while end > h.end and text[end - 1] in _ADDR_SEP:
+                end -= 1
+            if end == h.end:
+                continue
+        h.end = end
+        h.value = text[h.start : end]
 
 
 def _orig_span(text: str, stripped_len: int, marks: list[int], start: int, end: int) -> tuple[int, int]:

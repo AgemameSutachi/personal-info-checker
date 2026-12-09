@@ -3,7 +3,8 @@
 
 2026-11-16 に、書き方を変えた 113 通りを検出器に通して取りこぼした形を直した。直さなかった形（フリーダイヤル・
 年の無い誕生日・英字だけの名前・敬称の前の空白）は、末尾の試験で拾わないことを押さえる。「[at]」で書くアドレスは
-2026-12-09 に拾うようにした（tests/test_detectors.py の test_email_at_word_*）。
+2026-12-09 に拾うようにした（tests/test_detectors.py の test_email_at_word_*）。住所の値が「一丁目2」で切れて
+「番3号」が外に残るのも同じ日に直した（test_address_*）。
 値はすべて架空（住所は実在しない番地）。Rust 拡張があれば Rust の経路、無ければ Python の経路を試す
 （両者の一致は tests/test_rust_equivalence.py の SEEDS が確かめる）。
 """
@@ -17,7 +18,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from pii_checker import remedy_write  # noqa: E402
 from pii_checker.detectors import detect, normalize  # noqa: E402
+from pii_checker.remedy_write import DummyMaker  # noqa: E402
 
 
 def found(text: str, header: str | None = None) -> dict[str, tuple[str, str]]:
@@ -96,6 +99,68 @@ def test_aza_in_prose_is_not_address():
     assert "address" not in found("東京都千代田区の文字コード1")
     assert "address" not in found("東京都千代田区で使う最大字数100")
     assert found("沖縄県那覇市字安里999")["address"][1] == "沖縄県那覇市字安里999"
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # 住所の式は最初の丁目で止まり「一丁目2」で切れていた（「番3号」が値の外に残り、伏せても番地が読めた）
+        ("住所: 東京都千代田区丸の内一丁目2番3号", "東京都千代田区丸の内一丁目2番3号"),
+        ("東京都千代田区丸の内一丁目2番3号の山田様", "東京都千代田区丸の内一丁目2番3号"),
+        ("東京都千代田区丸の内1丁目2番地3", "東京都千代田区丸の内1丁目2番地3"),
+        ("東京都千代田区丸の内一丁目二番三号", "東京都千代田区丸の内一丁目二番三号"),
+        ("東京都千代田区丸の内六丁目10番1号", "東京都千代田区丸の内六丁目10番1号"),
+        ("東京都千代田区丸の内2丁目7番2号 ビル3F", "東京都千代田区丸の内2丁目7番2号"),
+        ("東京都千代田区丸の内1丁目2番3号室", "東京都千代田区丸の内1丁目2番3号"),
+        ("東京都千代田区丸の内一丁目2番3号-401", "東京都千代田区丸の内一丁目2番3号-401"),
+        ("東京都千代田区丸の内１丁目２番３号", "東京都千代田区丸の内1丁目2番3号"),
+        ("千代田区丸の内一丁目2番3号", "千代田区丸の内一丁目2番3号"),
+        # 見えない字の区切りの後ろに電話が続くもの（元の本文を探す窓の経路）
+        ("東京都千代田区丸の内一丁目2番3号​電話03-1234-5678", "東京都千代田区丸の内一丁目2番3号"),
+    ],
+)
+def test_address_value_reaches_ban_and_go(text, value):
+    assert found(text)["address"][1] == value
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # 漢数字は単位つきのときだけ伸ばす。単位の無い数は「番」「番地」の直後だけ
+        ("東京都千代田区丸の内一丁目の三人", "東京都千代田区丸の内一丁目"),
+        ("東京都千代田区丸の内一丁目2番3号2024年入居", "東京都千代田区丸の内一丁目2番3号"),
+        ("東京都千代田区丸の内1丁目2番 電話03-1234-5678", "東京都千代田区丸の内1丁目2番"),
+        ("東京都千代田区丸の内一丁目2番2024年4月入居", "東京都千代田区丸の内一丁目2番"),
+        ("東京都千代田区丸の内1丁目2番地03-1234-5678", "東京都千代田区丸の内1丁目2番地"),
+        ("東京都千代田区丸の内1丁目2番地09012345678", "東京都千代田区丸の内1丁目2番地"),
+        ("東京都千代田区丸の内一丁目2番目の家", "東京都千代田区丸の内一丁目2"),
+        ("東京都千代田区丸の内1丁目2番線", "東京都千代田区丸の内1丁目2"),
+        ("東京都千代田区丸の内一丁目2番2024-04-01入居", "東京都千代田区丸の内一丁目2番"),
+        ("東京都千代田区丸の内一丁目2番2024/04/01入居", "東京都千代田区丸の内一丁目2番"),
+        ("東京都千代田区丸の内1丁目2番地1980-01-02", "東京都千代田区丸の内1丁目2番地"),
+        ("東京都千代田区丸の内一丁目2番12:00集合", "東京都千代田区丸の内一丁目2番"),
+        ("東京都千代田区丸の内一丁目2番3人", "東京都千代田区丸の内一丁目2番"),
+    ],
+)
+def test_address_tail_stops_at_non_address(text, value):
+    assert found(text)["address"][1] == value
+
+
+@pytest.mark.parametrize(
+    "text", ["東京都千代田区の文字コード1番目を見る", "東京都千代田区の文字コード1号", "大阪府大阪市の文字列3番地"]
+)
+def test_aza_shape_is_not_extended_into_address(text):
+    # 「字＋数」の誤った形は伸ばす前の値で落とす（伸ばした「1番」で番地ありと読まない）
+    assert "address" not in found(text)
+
+
+def test_address_dummy_covers_ban_and_go():
+    """伏せる対処は伸ばした値の全体を置き換え、「番3号」を残さない。"""
+    text = "送り先：東京都千代田区丸の内一丁目２番３号の山田様"
+    spans = [(h.start, h.end, h.pii_type) for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert spans
+    out = remedy_write.replace_spans(text, spans, DummyMaker("fixed"))
+    assert out == "送り先：＊＊＊の山田様"
 
 
 @pytest.mark.parametrize(

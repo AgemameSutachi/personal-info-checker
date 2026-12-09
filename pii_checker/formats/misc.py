@@ -1789,11 +1789,13 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
     PIL では開けないので、まず Windows の画像の部品（WIC・Windows の HEIF の拡張）で開き、開けなければ
     pillow-heif（入っていれば）で開く。どちらも開けなければ、入れ方を添えて検査できない項目にする。
     pillow-heif は必須の依存にしない（配布の wheel が GPLv2 の x265 を含むため、配布版の exe には入れていない）。
-    連写・深度などの補助の画像は読まず、主の画像だけを検査する。
+    主の画像のほかに単独で見せる画像（連写・画像の集まり）も読む（``heif.read_images``）。Windows の部品は主の画像しか
+    開けないので、主の画像の番号（pitm）だけを替えた写しを開く。pillow-heif は画像を順に開ける（seek）。
+    縮小版・奥行きなどの補助の画像・格子の区画は読まない。開けない画像が残れば一部だけ検査したことにする。
     """
     from PIL import Image
 
-    from .. import ocr
+    from .. import heif, ocr
 
     if not _scan_heif_metadata(blob, item, col):  # 写真の情報は、OCR を使わなくても読む
         head = blob.head(_EXIF_SCAN_HEAD)
@@ -1840,13 +1842,98 @@ def handle_image_unsupported(ctx: ScanContext, blob: Blob, item: ItemResult, col
                 f"壊れていなければ、{HEIF_HELP}{detail}"
             )
     w, h = img.size
-    if max(w, h) < ctx.options.min_image_px:
-        item.method = f"{w}×{h}px の小さな画像（文字を読み取れる大きさでないため検査不要）"
-        return
-    text = ocr.ocr_pil_image(img)
-    item.method = f"OCR（HEIC/AVIF・{w}×{h}px・{how}で開いた）"
-    item.notes.append("画像の文字は OCR で読み取った（手書き・かすれ・小さい文字は読み落としうる）")
-    col.add_lines(text, location_prefix="OCR ", method="OCR", ocr=True)
+    read = 0  # OCR で読んだ画像の数
+    if max(w, h) >= ctx.options.min_image_px:
+        col.add_lines(ocr.ocr_pil_image(img), location_prefix="OCR ", method="OCR", ocr=True)
+        read += 1
+    others, failed, total = _ocr_heif_others(ctx, blob, data, img if how == "pillow-heif" else None, col)
+    read += others
+    skipped = max(0, total - heif.MAX_OTHER_IMAGES)
+    lost = []
+    if failed:
+        lost.append(f"開けなかった画像 {failed} 枚")
+    if skipped:
+        lost.append(f"枚数が多いため読まなかった画像 {skipped} 枚")
+    if read:
+        size = f"主の画像 {w}×{h}px・ほか {total} 枚" if total else f"{w}×{h}px"
+        item.method = f"OCR（HEIC/AVIF・{size}・{how}で開いた）"
+        item.notes.append("画像の文字は OCR で読み取った（手書き・かすれ・小さい文字は読み落としうる）")
+        done = "読めた画像は検査した"
+    else:
+        size = f"{w}×{h}px ほか {total} 枚の" if total else f"{w}×{h}px の"
+        need = "）" if lost else "ため検査不要）"  # 読んでいない画像が残るときは「検査不要」と書かない
+        item.method = f"{size}小さな画像（文字を読み取れる大きさでない{need}"
+        done = "開けた画像は小さく、文字を読み取れる大きさでない"
+    if lost:
+        raise PartialScan(
+            f"HEIC/AVIF の中の画像のうち、{'・'.join(lost)}がある（要目視。{done}）。"
+            "Windows のフォトは代表の1枚しか見せないので、iPhone・Mac の写真のアプリか、複数の画像を書き出せる"
+            "変換の道具で1枚ずつ JPEG に書き出せば検査できる"
+        )
+
+
+def _ocr_heif_others(ctx: ScanContext, blob: Blob, data: bytes, pil_img, col: Collector) -> tuple[int, int, int]:
+    """HEIF の主の画像以外に単独で見せる画像（連写・画像の集まり）を OCR で読む。（読んだ数・開けなかった数・主の画像以外の総数）。
+
+    pil_img は pillow-heif で開いた画像（無ければ Windows の部品で、主の画像の番号だけを替えた写しを開く）。
+    読むのは ``heif.MAX_OTHER_IMAGES`` 枚まで。小さな画像は読んだ数にも開けなかった数にも数えない。
+    作りを読めない HEIF は、前と同じく主の画像だけを読む。
+    """
+    from .. import heif, ocr
+
+    read = failed = 0
+    try:
+        with blob.open() as f:
+            images = heif.read_images(f, blob.size)
+    except (heif.HeifError, OSError):
+        images = None
+    if pil_img is not None:
+        # pillow-heif（libheif）は、隠した・縮小版・補助・部品の画像を除いた画像（images.top_level と同じもの）を
+        # 一覧の順に返す（2026-12-09 に確かめた）。主の画像の別の版・同じ置き場の画像は除かないので、数と主の画像の
+        # 位置が合えば read_images の除き方を当てる。合わなければ全部を読む
+        count = getattr(pil_img, "n_frames", 1)
+        first = pil_img.tell()
+        if images and len(images.top_level) == count and images.top_level[first : first + 1] == [images.primary]:
+            wanted = set(images.others)
+            frames = [i for i, item_id in enumerate(images.top_level) if item_id in wanted]
+            total = len(images.others) + images.skipped
+        else:
+            frames = [i for i in range(count) if i != first]
+            total = len(frames)
+            if images and len(images.others) + images.skipped > total:
+                # 開いた部品が作りより少なく数えた（Pillow 自身の AVIF の部品は 1 枚と数える）。数えなかった画像は
+                # 開けなかった画像にする（黙って抜けないように）
+                total = len(images.others) + images.skipped
+                failed = min(total, heif.MAX_OTHER_IMAGES) - min(len(frames), heif.MAX_OTHER_IMAGES)
+        for n, i in enumerate(frames[: heif.MAX_OTHER_IMAGES], start=2):
+            try:
+                pil_img.seek(i)
+                pil_img.load()
+            except Exception:  # pillow-heif の中の失敗（壊れている・未対応の符号化）
+                failed += 1
+                continue
+            read += _ocr_heif_one(ctx, pil_img, n, col)
+        return read, failed, total
+    if images is None:
+        return 0, 0, 0
+    for n, item_id in enumerate(images.others, start=2):
+        try:
+            img = ocr.open_with_wic(heif.with_primary(data, images, item_id))
+        except (ValueError, heif.HeifError):
+            failed += 1
+            continue
+        read += _ocr_heif_one(ctx, img, n, col)
+    return read, failed, len(images.others) + images.skipped
+
+
+def _ocr_heif_one(ctx: ScanContext, img, n: int, col: Collector) -> int:
+    """HEIF の n 枚目の画像を OCR で読む。小さくて読まなければ 0、読めば 1。"""
+    from .. import ocr
+
+    if max(img.size) < ctx.options.min_image_px:
+        return 0
+    col.add_lines(ocr.ocr_pil_image(img), location_prefix=f"OCR 画像{n} ", method="OCR", ocr=True)
+    return 1
 
 
 def handle_out_of_scope(ctx: ScanContext, blob: Blob, item: ItemResult, col: Collector, depth: int) -> None:

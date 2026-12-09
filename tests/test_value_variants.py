@@ -19,7 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pii_checker import remedy_write  # noqa: E402
+from pii_checker import detectors, remedy_write  # noqa: E402
 from pii_checker.detectors import Confidence, detect, normalize  # noqa: E402
 from pii_checker.remedy_write import DummyMaker  # noqa: E402
 
@@ -318,6 +318,144 @@ def test_many_spaced_addresses_stay_fast():
     values = [h.value for h in detect(normalize(text)) if h.pii_type == "address"]
     assert time.perf_counter() - t0 < 2.0
     assert len(values) == 8000
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # 番地を「の」や漢数字＋ダッシュでつなぐ書き方は、住所の式が丁目・番・号か「数-数」しか読まず0件だった
+        ("送付先: 東京都千代田区丸の内1の2の3 まで", "東京都千代田区丸の内1の2の3"),
+        ("送付先: 東京都千代田区丸の内一の二の三 まで", "東京都千代田区丸の内一の二の三"),
+        ("送付先: 東京都千代田区丸の内一ー二ー三 まで", "東京都千代田区丸の内一ー二ー三"),
+        ("送付先: 東京都千代田区丸の内一－二－三 まで", "東京都千代田区丸の内一-二-三"),
+        ("送付先: 東京都千代田区丸の内一‐二‐三 まで", "東京都千代田区丸の内一‐二‐三"),
+        ("住所 大阪府大阪市北区梅田３の１の１", "大阪府大阪市北区梅田3の1の1"),
+        ("東京都港区六本木六ノ十ノ一", "東京都港区六本木六ノ十ノ一"),
+        ("東京都三鷹市下連雀三の一の一", "東京都三鷹市下連雀三の一の一"),
+        ("神奈川県横浜市西区みなとみらい2の3の1", "神奈川県横浜市西区みなとみらい2の3の1"),
+        ("北海道札幌市中央区北一条西二の一の一", "北海道札幌市中央区北一条西二の一の一"),
+        # 後ろの部屋番号は前の直しと同じく伸ばす・後ろの電話は別の1件
+        ("東京都千代田区丸の内1の2の3-401", "東京都千代田区丸の内1の2の3-401"),
+        ("東京都千代田区丸の内1の2の3 03-1234-5678", "東京都千代田区丸の内1の2の3"),
+        # ハイフンの仲間はどれでもつなぐ（数学のマイナス・en ダッシュ・em ダッシュ）
+        ("東京都千代田区丸の内一−二−三", "東京都千代田区丸の内一−二−三"),
+        ("東京都千代田区丸の内一–二–三", "東京都千代田区丸の内一–二–三"),
+        ("東京都千代田区丸の内一—二—三", "東京都千代田区丸の内一—二—三"),
+        # 4つ目（部屋番号）まで値に含める
+        ("東京都千代田区丸の内一ー二ー三ー四〇一", "東京都千代田区丸の内一ー二ー三ー四〇一"),
+        ("東京都千代田区丸の内一の二の三の四", "東京都千代田区丸の内一の二の三の四"),
+        # 丁目・ハイフンの後ろの「の数」も値に含める（RE_ADDRESS の値を伸ばす）
+        ("東京都千代田区丸の内1丁目2の3", "東京都千代田区丸の内1丁目2の3"),
+        ("東京都千代田区丸の内一丁目二の三", "東京都千代田区丸の内一丁目二の三"),
+        ("東京都千代田区丸の内1-2の3", "東京都千代田区丸の内1-2の3"),
+        ("東京都千代田区丸の内1丁目2の3人", "東京都千代田区丸の内1丁目2"),
+        ("東京都千代田区丸の内1-2の会議室", "東京都千代田区丸の内1-2"),
+        # 「の」の後ろが数・量・金額の続きなら伸ばさない
+        ("東京都港区芝1-2の1か月", "東京都港区芝1-2"),
+        ("東京都港区芝5-1-2の1つ目の建物", "東京都港区芝5-1-2"),
+        ("東京都港区芝1-2の3,000円", "東京都港区芝1-2"),
+        ("東京都港区芝三丁目一の二百", "東京都港区芝三丁目"),
+        # 「から」は伸ばす・建物の中の位置（階・棟・出口の番号）は伸ばさない
+        ("東京都港区芝1-2の3から徒歩5分", "東京都港区芝1-2の3"),
+        ("東京都港区芝一丁目二の三から徒歩", "東京都港区芝一丁目二の三"),
+        ("東京都港区芝1-2-3の2階", "東京都港区芝1-2-3"),
+        ("大阪府大阪市北区梅田1-2-3の5番出口", "大阪府大阪市北区梅田1-2-3"),
+    ],
+)
+def test_address_with_linked_banchi(text, value):
+    assert found(text)["address"][1] == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "東京都の1の2の話",
+        "東京都千代田区丸の内の一の話",
+        "東京都港区の1の2の3",  # 町名が無い
+        "東京都港区で一の二の三人",
+        "東京都千代田区丸の内1の2の3歳",
+        "東京都千代田区丸の内1の2",  # 2つだけは番地と決めない
+        "東京都千代田区丸の内1の2の3の4の5",  # 5つは番地でない数の並び
+        "大阪府大阪市の第一の二の三会議室",
+        "東京都港区1の2の3",
+        "東京都港区第一の二の三",
+        # 条文・図表の番号
+        "東京都港区条例第1の2の3条",
+        "東京都千代田区規則第一の二の三",
+        "東京都港区様式第1の2の3",
+        "東京都港区別表1の2の3",
+        "東京都港区図1の2の3参照",
+        "東京都港区資料1の2の3",
+        "東京都港区で会議1の2の3",
+        "東京都港区内の店舗1の2の3",
+        "東京都千代田区丸の内1の2の3条",
+        # 町名の末尾が文書・設問・部屋の字・片仮名の語
+        "東京都港区報告書1の2の3",
+        "東京都港区要綱1の2の3",
+        "東京都港区附則1の2の3",
+        "東京都港区設問1の2の3",
+        "東京都港区会議室1の2の3",
+        "東京都中央区ガイドライン2の3の1",
+        "東京都港区マニュアル1の2の3",
+        "東京都港区要領1の2の3",
+        "東京都港区通知1の2の3",
+        "東京都港区目次1の2の3",
+        "東京都港区回答一の二の三",
+        # 長音でつないだ5つ以上の数（頭の数・長音を町名に吸い込まない）
+        "東京都港区三田一ー二ー三ー四ー五ー六",
+        "東京都港区三田ー一ー二ー三",
+    ],
+)
+def test_linked_number_is_not_address(text):
+    assert "address" not in found(text)
+
+
+@pytest.mark.parametrize(
+    "text, conf, needs_person",
+    [
+        ("ABC病院 東京都千代田区丸の内1の2の3", Confidence.LOW, False),
+        ("東京都千代田区丸の内1の2の3", Confidence.MEDIUM, True),
+        ("自宅 東京都千代田区丸の内一ー二ー三", Confidence.MEDIUM, False),
+    ],
+)
+def test_linked_address_is_classified_like_others(text, conf, needs_person):
+    (h,) = [h for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert (h.confidence, h.needs_person) == (conf, needs_person)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("送り先：東京都千代田区丸の内1の2の3の山田様", "送り先：＊＊＊の山田様"),
+        ("送り先：東京都千代田区丸の内一ー二ー三 山田様", "送り先：＊＊＊ 山田様"),
+    ],
+)
+def test_linked_address_dummy_covers_whole_banchi(text, expected):
+    spans = [(h.start, h.end, h.pii_type) for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert spans
+    assert remedy_write.replace_spans(text, spans, DummyMaker("fixed")) == expected
+
+
+def test_many_linked_addresses_stay_fast():
+    """「の」でつないだ住所と空白で区切った住所が何千行も混じる本文で、件数の二乗で遅くならない。"""
+    text = "\n".join(["東京都千代田区丸の内 1-2-3", "東京都港区三田1の2の3"] * 4000)
+    t0 = time.perf_counter()
+    values = [h.value for h in detect(normalize(text)) if h.pii_type == "address"]
+    assert time.perf_counter() - t0 < 2.0
+    assert len(values) == 8000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "東京都千代田区丸の内1の2の3",
+        "東京都千代田区丸の内一ー二ー三",
+    ],
+)
+def test_linked_address_found_without_rust(text, monkeypatch):
+    """Rust 版の式には無いので、Python の経路でも同じに拾う（両方の経路の後で足す）。"""
+    monkeypatch.setattr(detectors, "_RUST", None)
+    assert detectors._detect_plain(normalize(text), None)[0].value == text
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 
+from .detectors import _INVISIBLE_CHARS
 from .models import Confidence
 
 try:  # Python 3.11 以降の正規表現の構文解析（形を調べるだけに使う）
@@ -58,10 +59,8 @@ CONFIDENCE_WORDS = {
 DEFAULT_CONFIDENCE = Confidence.MEDIUM
 
 # 許可リストの照合で除く文字（空白・ハイフンの仲間・括弧）。電話番号の「03-1234-5678」「(03)1234-5678」を同じに扱う
-# 字の後ろの異体字セレクタ（見えない字形の印・detectors._RE_SELECTOR と同じ範囲）も除き、「山崎＋印＋太郎」を「山崎太郎」と同じに扱う
-_RE_ALLOW_STRIP = re.compile(
-    r"[\s\-‐‑‒–—―ー−()" + chr(0xFE00) + "-" + chr(0xFE0F) + chr(0xE0100) + "-" + chr(0xE01EF) + "]"
-)
+# 字の後ろの異体字セレクタ・見えない書式の字（detectors._RE_SELECTOR と同じ範囲）も除き、「山崎＋印＋太郎」を「山崎太郎」と同じに扱う
+_RE_ALLOW_STRIP = re.compile(r"[\s\-‐‑‒–—―ー−()" + _INVISIBLE_CHARS + "]")
 # 氏名の検出値に付く敬称（「山田太郎様」を許可リストの「山田太郎」と同じに扱う）
 _RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|君|くん|ちゃん)$")
 

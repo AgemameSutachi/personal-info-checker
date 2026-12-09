@@ -12,6 +12,7 @@ import functools
 import logging
 import re
 from bisect import bisect_left, bisect_right
+from itertools import accumulate
 import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -613,20 +614,46 @@ def fold_variants(text: str) -> str:
 
 
 # 異体字セレクタ（字形を選ぶ印。「葛」の後ろの U+E0100 など・IVS と標準の FE00〜FE0F）。字の後ろに付く見えない文字で、
-# NFKC でも消えない。挟まると「山崎 太郎様」の姓と名がつながらず0件になるので、落として探し、位置を元の本文へ写し戻す
-_RE_SELECTOR = re.compile("[" + chr(0xFE00) + "-" + chr(0xFE0F) + chr(0xE0100) + "-" + chr(0xE01EF) + "]")
+# NFKC でも消えない。挟まると「山崎 太郎様」の姓と名がつながらず0件になるので、落として探し、位置を元の本文へ写し戻す。
+# 見えない書式の字（ゼロ幅の空白・つなぎ U+200B〜200F・語をつなぐ U+2060〜2064・BOM の U+FEFF・ソフトハイフン U+00AD）も
+# 同じく NFKC で消えず、Web からの写しなどで氏名・電話・メールの途中に挟まって0件にするので、同じ道で落とす
+_INVISIBLE_CHARS = (
+    chr(0xFE00)
+    + "-"
+    + chr(0xFE0F)
+    + chr(0xE0100)
+    + "-"
+    + chr(0xE01EF)
+    + chr(0x200B)
+    + "-"
+    + chr(0x200F)
+    + chr(0x2060)
+    + "-"
+    + chr(0x2064)
+    + chr(0xFEFF)
+    + chr(0x00AD)
+)
+_RE_INVISIBLE = re.compile("[" + _INVISIBLE_CHARS + "]")
+# 異体字セレクタだけ（字の後ろに付く印。検出の値の後ろに付いていれば値に含める）
+_RE_VS = re.compile("[" + chr(0xFE00) + "-" + chr(0xFE0F) + chr(0xE0100) + "-" + chr(0xE01EF) + "]")
+# 見えない書式の字だけ（区切りにも使われる。_detect_uncached が元の本文でも探す）
+_RE_FORMAT = re.compile(
+    "[" + chr(0x200B) + "-" + chr(0x200F) + chr(0x2060) + "-" + chr(0x2064) + chr(0xFEFF) + chr(0x00AD) + "]"
+)
+# 見えない書式の字の前後で元の本文を探し直す幅（字数）。行がこれより長ければ行の中をこの幅に絞る
+_FORMAT_WINDOW = 200
 
 
 def strip_selectors(text: str) -> tuple[str, list[int] | None]:
-    """異体字セレクタを落とした本文と、落とした所の一覧を返す（セレクタが無ければ (text, None)）。
+    """異体字セレクタ・見えない書式の字を落とした本文と、落とした所の一覧を返す（無ければ (text, None)）。
 
     一覧は、落とした1字ごとに「落とした本文でその字の直後に来る字の位置」を昇順に並べたもの（_orig_pos で元の位置へ戻す）。
     本文の字数ぶんの対応表は作らない（数百万字の本文で 300MB を超えたため。絵文字の U+FE0F の多い本文もこの道を通る）。
     """
-    if text.isascii() or not _RE_SELECTOR.search(text):
+    if text.isascii() or not _RE_INVISIBLE.search(text):
         return text, None
-    marks = [m.start() - k for k, m in enumerate(_RE_SELECTOR.finditer(text))]
-    return _RE_SELECTOR.sub("", text), marks
+    marks = [m.start() - k for k, m in enumerate(_RE_INVISIBLE.finditer(text))]
+    return _RE_INVISIBLE.sub("", text), marks
 
 
 def _orig_pos(marks: list[int], i: int) -> int:
@@ -1517,13 +1544,93 @@ def _detect_uncached(text: str, header: str | None) -> list[Hit]:
 
     異体字を寄せた本文（fold_variants）で探し、値は元の本文の同じ位置の字に戻す（「山﨑 太郎様」は「山崎 太郎様」ではなく元の字で返す）。
     異体字セレクタは落として探し（strip_selectors）、位置と値を元の本文へ写し戻す（値は字の後ろのセレクタも含めて返す）。
+    見えない書式の字（ゼロ幅の空白など）は区切りにも使われ、落とすと「メール＋ZWSP＋tel:」「住所＋ZWSP＋電話」
+    「山田様＋ZWSP＋鈴木様」がつながって拾えない・1件になるので、その字の近くは元の本文でも探し（_format_window_hits）、
+    つながった検出の範囲に元の本文の検出が2件以上あるか種類が違えば元の本文の検出を採り、ほかは重ならないものを足す。
     """
     stripped, marks = strip_selectors(text)
-    if marks is not None:
-        hits = _detect_uncached(stripped, None if header is None else strip_selectors(header)[0])
-        for h in hits:
-            _map_back(h, text, stripped, marks)
+    if marks is None:
+        return _detect_plain(text, header)
+    hits = _detect_plain(stripped, None if header is None else strip_selectors(header)[0])
+    for h in hits:
+        _map_back(h, text, stripped, marks)
+    if not _RE_FORMAT.search(text, 1):  # 先頭の1字（ファイルの頭の BOM など）は区切りではない
         return hits
+    orig = sorted(_format_window_hits(text, header), key=lambda h: (h.start, h.end))
+    if not orig:
+        return hits
+    starts = [h.start for h in orig]
+    reach = list(accumulate((h.end for h in orig), max))  # i 番目までの検出の終わりの最大
+
+    def overlapping(s: int, e: int) -> list[Hit]:
+        """元の本文の検出のうち [s, e) と重なるもの。"""
+        found = []
+        j = bisect_left(starts, e) - 1  # e より前に始まる検出のうち最後のもの
+        while j >= 0 and reach[j] > s:  # reach[j] <= s なら orig[:j+1] はどれも s までに終わる
+            if orig[j].end > s:
+                found.append(orig[j])
+            j -= 1
+        return found
+
+    kept = []
+    for h in hits:
+        inside = overlapping(h.start, h.end) if _RE_FORMAT.search(text, h.start, h.end) else []
+        if len(inside) >= 2 or any(o.pii_type != h.pii_type for o in inside):
+            continue  # 見えない字の区切りをまたいでつながった検出。元の本文の検出を採る
+        kept.append(h)
+    spans = sorted((h.start, h.end) for h in kept)
+    k_starts = [s for s, _ in spans]
+    k_reach = list(accumulate((e for _, e in spans), max))
+    extra = []
+    for o in orig:
+        i = bisect_left(k_starts, o.end) - 1  # o の終わりより前に始まる検出のうち最後のもの
+        if i < 0 or k_reach[i] <= o.start:
+            extra.append(o)
+    if not extra and len(kept) == len(hits):
+        return hits
+    return sorted(kept + extra, key=lambda h: (h.start, h.end))
+
+
+def _format_window_hits(text: str, header: str | None) -> list[Hit]:
+    """見えない書式の字（先頭の1字を除く）を含む行を、元の本文のまま探した検出（位置は text の中）。
+
+    長い行は字の前後 _FORMAT_WINDOW 字に絞る（130万字の本文に1字あるだけで全体を2回探すと2〜4倍遅かった）。
+    絞った窓の端に触れる検出は、窓で切れた値かもしれないので捨てる（行の頭と終わり・本文の端は切れていない）。
+    見出しは窓が本文の全体のときだけ渡す（見出しの規則は本文の全体を1つの値とみるため）。
+    窓の中の字でも窓の終わりを伸ばし（伸ばさないと、その字の後ろの値が窓の端で切れて捨てられ、つながった検出が残った）、
+    間が _FORMAT_WINDOW 字以内の窓は合わせる（行ごとに字のある本文で、2万行を1行ずつ探すと全体を2回探すより遅かった）。
+    窓の合計が本文の半分を超えたら、本文の全体を1回探す。
+    """
+    n = len(text)
+    windows: list[list[int]] = []
+    for m in _RE_FORMAT.finditer(text, 1):
+        p = m.start()
+        s = text.rfind("\n", max(0, p - _FORMAT_WINDOW), p) + 1 or max(0, p - _FORMAT_WINDOW)
+        e = text.find("\n", p, p + _FORMAT_WINDOW + 1)
+        if e < 0:
+            e = min(n, p + _FORMAT_WINDOW + 1)
+        if windows and s <= windows[-1][1] + _FORMAT_WINDOW:
+            windows[-1][1] = max(windows[-1][1], e)
+        else:
+            windows.append([s, e])
+    if sum(e - s for s, e in windows) * 2 > n:
+        windows = [[0, n]]
+    found = []
+    for s, e in windows:
+        whole = s == 0 and e == n
+        cut_head = s > 0 and text[s - 1] != "\n"
+        cut_tail = e < n and text[e] != "\n"
+        for h in _detect_plain(text[s:e], header if whole else None):
+            if (cut_head and h.start == 0) or (cut_tail and h.end == e - s):
+                continue
+            h.start += s
+            h.end += s
+            found.append(h)
+    return found
+
+
+def _detect_plain(text: str, header: str | None) -> list[Hit]:
+    """1つの本文の検出（異体字は寄せて探し、値を元の字に戻す）。セレクタ・見えない字の扱いは _detect_uncached が受け持つ。"""
     original = text
     text = fold_variants(text)
     if header is not None:
@@ -1547,20 +1654,23 @@ def _detect_uncached(text: str, header: str | None) -> list[Hit]:
 
 
 def _orig_span(text: str, stripped_len: int, marks: list[int], start: int, end: int) -> tuple[int, int]:
-    """セレクタを落とした本文の [start, end) を元の本文の範囲にする（終わりの字の後ろのセレクタも含める）。"""
+    """見えない字を落とした本文の [start, end) を元の本文の範囲にする。
+
+    終わりの字の後ろの異体字セレクタは含める（字の一部）。見えない書式の字は区切りかもしれないので含めない。
+    """
     if start >= stripped_len:
         return len(text), len(text)
     o_start = _orig_pos(marks, start)
     if end <= start:
         return o_start, o_start
     o_end = _orig_pos(marks, min(end, stripped_len) - 1) + 1
-    while o_end < len(text) and _RE_SELECTOR.match(text[o_end]):
+    while o_end < len(text) and _RE_VS.match(text[o_end]):
         o_end += 1
     return o_start, o_end
 
 
 def _map_back(h: Hit, text: str, stripped: str, marks: list[int]) -> None:
-    """セレクタを落とした本文で見つけた検出の位置と値を、元の本文（text）へ写し戻す。"""
+    """見えない字を落とした本文で見つけた検出の位置と値を、元の本文（text）へ写し戻す。"""
     n = len(stripped)
     if stripped[h.start : h.end] == h.value:
         h.start, h.end = _orig_span(text, n, marks, h.start, h.end)

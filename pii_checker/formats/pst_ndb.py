@@ -35,10 +35,20 @@ _MAX_TREE_LEVEL = 8  # B 木の深さの上限（実物は 2〜4 段）
 _MAX_BLOCK_LEVEL = 2  # XXBLOCK まで
 # 覚えておく BBT のページの元の大きさの合計。葉は 512 バイトのページなら 2,048 枚（ほどいた形で版により 6〜12MB）。
 # 中間のページは葉の 20〜170 分の 1 しかないので別に多めに覚え、引く順が乱れても読み直すのが葉の1枚で済むようにする
-# （512 バイトのページなら 16,384 枚＝版 23 でブロック 650 万個分の索引。配列にほどいて 2〜12MB。
-# それより大きい PST は、乱れた順で引くと中間も読み直す。結果は同じで少し遅くなるだけ）
+# （512 バイトのページなら 16,384 枚＝版 23 でブロック 650 万個分の索引。配列にほどいて 2〜12MB）。
+# 大きい PST はファイル 1GB あたり 1MB に広げる（上限 64MB＝ページが詰まっていれば版 23 でブロック 5,200 万個分）。
+# 枠は上限で、覚えるのは実際に読んだページだけなので、小さい PST のメモリは変わらない。
+# 枠を超える PST は、乱れた順で引くと中間も読み直す（結果は同じ。全部を乱れた順で引くと 2.5 倍ほど遅い）
 _LEAF_CACHE_BYTES = 1 << 20
 _INNER_CACHE_BYTES = 8 << 20
+_INNER_CACHE_BYTES_MAX = 64 << 20
+_INNER_CACHE_PER_FILE = 1024  # ファイルの大きさの何分の1まで中間のページを覚えるか
+
+
+def _inner_cache_pages(size: int, page: int) -> int:
+    """BBT の中間のページを覚える枚数。ファイルが大きいほど索引も大きいので、枠を広げる。"""
+    budget = min(max(_INNER_CACHE_BYTES, size // _INNER_CACHE_PER_FILE), _INNER_CACHE_BYTES_MAX)
+    return max(64, budget // page)
 
 
 class PstFormatError(ValueError):
@@ -80,7 +90,7 @@ class PstFile:
         self._leaves: OrderedDict[int, tuple] = OrderedDict()
         self._inner: OrderedDict[int, tuple] = OrderedDict()
         self._leaf_max = max(64, _LEAF_CACHE_BYTES // self.page)
-        self._inner_max = max(64, _INNER_CACHE_BYTES // self.page)
+        self._inner_max = _inner_cache_pages(self.size, self.page)
         self._leaf: dict[int, tuple[int, int, int]] = {}  # 最後に引いた葉のページ（続けて引く bid は近いことが多い）
         self._bbt_page(bbt_ib)  # 根のページだけは開くときに確かめる
 

@@ -456,6 +456,23 @@ def test_block_lookup_in_random_order_rereads_at_most_one_leaf():
     assert len(reads) <= len(bids) + len(pst._inner), (len(reads), len(bids))
 
 
+def test_inner_cache_grows_with_file_size():
+    import io
+
+    # 中間のページの枠は、小さい PST では 8MB 分のまま、大きい PST ほど広げ、64MB 分で止める
+    gb = 1 << 30
+    assert pst_ndb._inner_cache_pages(500 << 20, 512) == 16384
+    assert pst_ndb._inner_cache_pages(8 * gb, 512) == 16384
+    assert pst_ndb._inner_cache_pages(20 * gb, 512) == 40960
+    assert pst_ndb._inner_cache_pages(500 * gb, 512) == 131072
+    assert pst_ndb._inner_cache_pages(20 * gb, 4096) == 5120
+    assert pst_ndb._inner_cache_pages(0, 512) == 16384
+    # 開くときにファイルの大きさから枠を決めている
+    data = build_pst([Folder("受信トレイ", [_mail("1")])], 23, 0)
+    pst = pst_ndb.PstFile(io.BytesIO(data), 23, 0)
+    assert pst._inner_max == pst_ndb._inner_cache_pages(len(data), 512) == 16384
+
+
 def test_bbt_loop_is_stopped():
     import io
 

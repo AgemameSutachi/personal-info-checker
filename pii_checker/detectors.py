@@ -2334,6 +2334,27 @@ _RE_THING_LABEL_BEFORE = re.compile(
 )
 # 列見出しの語でもあるが、仮名の名（「メイ」「かな」）にもなるもの。値の最初の語がこれでも落とさない
 _KANA_NAMES_LIKE_HEADER = frozenset("セイ メイ かな カナ".split())
+# 「氏名の見出し語＋名前」の値の語のうち会社・部署宛ての印（会社の語と御中）
+_RE_ORG_IN_LABEL_VALUE = re.compile(_RE_ORG_NAME.pattern + "|御中", re.I)
+_RE_NON_SPACE_RUN = re.compile(r"\S+")
+# 部署・支店の語（「総務部」「新宿支店」）。人の名前の語に数えない。「部」で終わる姓（阿部・服部・長谷部）があるので、
+# 3字以上で姓の一覧そのものでない語だけ
+_RE_DEPT_WORD = re.compile(r".{2,}(?:部|課|室|係|局|班|支店|支社|営業所|事業所|センター|事務局|部門|グループ|チーム)$")
+_RE_SURNAME_WORD = re.compile(rf"(?:{SURNAMES})")
+_RE_PLACE_WORD = re.compile(rf"(?:{PREFECTURES})")
+
+
+def _label_value_word_kind(word: str) -> str:
+    """「氏名の見出し語＋名前」の値の語の種類（place・org・dept・person・other）。"""
+    if _RE_PLACE_WORD.match(word):
+        return "place"
+    if _RE_ORG_IN_LABEL_VALUE.search(word):
+        return "org"
+    if _RE_DEPT_WORD.match(word) and not _RE_SURNAME_WORD.fullmatch(word):
+        return "dept"
+    return "person" if _RE_KANJI.search(word) else "other"
+
+
 _RE_NAME_CHAR = re.compile(NAME_CHARS)
 NAME_LABEL_CUT_NOTE = "（名前の字数の上限の8字で切れ、後ろに仮名・漢字が続くため 低）"
 NAME_LABEL_THING_NOTE = "（ファイル・引数などの物の名前・宛先の項目の後のため 低）"
@@ -2499,6 +2520,11 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
     人を指す語の後の会社・施設・地名と欄の語（「契約者 佐藤工業」「契約者 鈴木 名義」）
     """
     out = []
+    # 住所の検出の始まり（昇順）と、そこまでの終わりの最大（「氏名の見出し語＋名前」が住所の中から始まるかを引く）
+    addrs = sorted((a.start, a.end, bool(_RE_PLACE_WORD.match(a.value))) for a in hits if a.pii_type == "address")
+    addr_starts = [s for s, _, _ in addrs]
+    addr_max_ends = list(accumulate((e for _, e, _ in addrs), max))
+    addr_prefs = [p for _, _, p in addrs]  # 都道府県から始まる住所か
     for h in hits:
         if h.rule.startswith("列見出し"):
             out.append(h)  # 列の見出しで決めたものは値の形で落とさない
@@ -2599,23 +2625,81 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                 first not in _KANA_NAMES_LIKE_HEADER and header_category(first) is not None
             ):
                 continue
+            # 「宛先: 東京都千代田区丸の内1-2-3 山田太郎」の住所の頭（「東京都千代田区丸」）。値と同じ位置から始まる住所の
+            # ある値は名前ではない（住所の始まりの順の一覧を二分探索で引く。名前の検出ごとに住所を全部見ると、長い本文で
+            # 二乗に遅い）。値より前から始まって値を覆う住所は、住所の式が「／担当：山田太郎／TEL：03-1234」の区切りを
+            # またいで伸びたものなので見ない。都道府県なしの住所は、値がよくある姓で始まるなら名前から当たった住所の式の
+            # ほうが誤り（「氏名: 市川太郎港区芝1-2-3」の「市川太郎港区」）なので落とさない（「宛先: 千代田区丸の内1-2-3」は落とす）
+            j = bisect_left(addr_starts, h.start)
+            k = bisect_right(addr_starts, h.start)
+            if k > j and (any(addr_prefs[j:k]) or not _RE_SURNAME_WORD.match(h.value)):
+                continue
+            # 「氏名: 山田太郎 東京都千代田区丸の内…」で空白の後ろの語まで取り込んだ値は、住所の手前で切る
+            start, cut = h.start, h.end
+            if k < len(addr_starts) and addr_starts[k] < h.end:
+                cut = addr_starts[k]
+            if text[h.start : h.end] == h.value:
+                words = [m for m in _RE_NON_SPACE_RUN.finditer(text, h.start, cut) if _RE_WORD_CHAR.search(m.group())]
+                if not words:
+                    continue  # 長音・記号だけの値（「氏名: ーーー」の空欄）
+                # 語ごとの印: 都道府県で始まる地名（番地が無く住所として当たらない「東京都千代田区」）・会社の語・御中・
+                # 部署の語。どれでもなく漢字を含む語が人の名前の語
+                kinds = [_label_value_word_kind(m.group()) for m in words]
+                if kinds[0] == "place":
+                    # 「宛先: 東京都千代田区 山田太郎」は名前の語から始める。名前の語が無ければ地名だけ
+                    if "person" not in kinds:
+                        continue
+                    words = words[kinds.index("person") :]
+                    kinds = kinds[kinds.index("person") :]
+                    start = words[0].start()
+                if kinds[0] in ("org", "dept") and not _RE_HONORIFIC_IN_VALUE.search(h.value):
+                    # 「宛先: 株式会社山田商事 総務部 御中」「担当: 三井住友銀行」の会社・部署宛て。後ろに人の名前の語が
+                    # あれば残す（「株式会社サンプル 山田太郎」・敬称つき。列の値と同じ）
+                    if "person" not in kinds:
+                        continue
+                elif kinds[0] == "person":
+                    # 人の名前の後ろの所属・部署・地名（「担当: 山田太郎 みずほ銀行」「宛先: 山田太郎 御中」「担当: 阿部 総務部」）は、
+                    # その語の手前で切る
+                    rest = [m for m, kd in zip(words, kinds) if kd in ("org", "dept", "place")]
+                    if rest:
+                        cut = rest[0].start()
+            label_cut = start > h.start or cut < h.end
+            if label_cut:
+                while cut > start and text[cut - 1].isspace():
+                    cut -= 1
+                if cut - start < 2:
+                    continue  # 切ると1字（「宛名: 山東京都港区…」）。名前の式は2字から
+                first = _RE_SPACE.split(text[start:cut], maxsplit=1)[0]
+                # 地名の後ろへ移した最初の語にも、一般の語・見出しの語の判定をかけ直す（「宛先: 東京都 窓口」）
+                if start > h.start and (
+                    "名前" in first
+                    or first in _NOT_NAMES_AFTER_LABEL
+                    or (first not in _KANA_NAMES_LIKE_HEADER and header_category(first) is not None)
+                ):
+                    continue
+                label_start = h.start
+                h = replace(h, value=text[start:cut], start=start, end=cut)
+            else:
+                label_start = h.start
+            # 以下の見出し行・コードの形・物の名前の判定は、見出し語のすぐ後ろ（地名へ移す前の値の始まり）で見る
+            at_label = replace(h, start=label_start)
             # 固定幅の表の見出し行（「名前      年率      超過」の「年率」）
-            header_row = _name_label_in_header_row(text, h)
+            header_row = _name_label_in_header_row(text, at_label)
             if header_row == "drop":
                 continue
             if header_row == "low":
                 h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_IN_HEADER_ROW_NOTE)
             else:
                 # コードの日本語の変数への代入・関数の引数（`名前 = 有効["…"]`・`_成績(…, 名前="ベンチ")`）
-                shape = _name_label_code_shape(text, h)
+                shape = _name_label_code_shape(text, at_label)
                 if shape == "drop":
                     continue
                 if shape == "low":
                     h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_IN_CALL_NOTE)
             if h.confidence == Confidence.MEDIUM:
-                if _RE_THING_LABEL_BEFORE.search(text, max(0, h.start - 20), h.start):
+                if _RE_THING_LABEL_BEFORE.search(text, max(0, label_start - 20), label_start):
                     h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_LABEL_THING_NOTE)
-                elif first == h.value and _RE_NAME_CHAR.match(text, h.end):
+                elif first == h.value and not label_cut and _RE_NAME_CHAR.match(text, h.end):
                     # 値の字数の上限（8字）で切れて、後ろに仮名・漢字が続く（「氏名：突然送られてくるメールは…」の文）。
                     # 空白の後の語まで取り込んだ値（「氏名：山田太郎 新宿駅前のマンション」）は、切れたのが後ろの語なので下げない
                     h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_LABEL_CUT_NOTE)

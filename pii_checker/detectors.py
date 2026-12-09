@@ -218,6 +218,38 @@ RE_ADDRESS_TAIL = re.compile(
 # 始まる番地の終わりまで伸ばす（Rust 版も同じ式で止まるので、_extend_address_tails で両方の経路の後に）。
 # 町名と番地のあいだに本文が挟まるもの（「四番町の会議室で2番目」「四番町5年前の3番」）は伸ばさない
 RE_ADDRESS_BANCHO = re.compile(rf"[町丁]{NUM}(?:丁目|番地|番|号|{H}[0-9]+)(?:{H}?[0-9]+)*")
+# 町名と番地のあいだに空白（3つまで）を置く書き方（「東京都千代田区丸の内 1-2-3」）。RE_ADDRESS は町名の後の
+# 空白を越えないので、別の式で拾う（Rust 版には無く、_detect_plain で両方の経路の後に足す）。町名は次のどれかで、
+# ひらがな・「様」「殿」で終わらないもの（「港区の会議室 3-1」「港区で 10-15名」「港区 山田様 1-2」を町名と読まない）:
+# 漢字・カタカナで始まるもの・助詞でないひらがな4字までの後に漢字が続くもの（「みなみ野」「ひばりが丘」）・
+# 「みなとみらい」。元号・役所や資料の語（「京都市 平成 3-4」「港区役所 1-2」「港区 背番号 10番」）は町名と
+# 読まない。市区町村までに「の」を許さない（「大阪府の市場調査 2-3」「東京都内の市区町村 1-2」）。
+# 番地は丁目・番・番地か「1-2-3」の形で、0 で始まるもの（電話）・年で始まるもの（「2024-12-01」「2023-2024」）・
+# 郵便番号の形（「105-0011」）・単位の続くもの（「男性 20-29歳」）は外す。町名の末尾が「電話番号」「年代」
+# などの語のものも外す。大字・字の後ろは数だけの番地（「大字軽井沢 1323」）も読む。
+# 丁目・番の後ろは _extend_address_tails が伸ばす
+_ADDR_SP = r"[ \t　]{1,3}"
+_ADDR_SPACE_TOWN = (
+    r"(?:(?:[一-龥々ァ-ヶー][一-龥々ぁ-んァ-ヶー]{0,11}|(?![のでにをはがとへもやまかよ])[ぁ-ん]{1,4}[一-龥々ァ-ヶー]"
+    r"[一-龥々ぁ-んァ-ヶー]{0,8})(?<![ぁ-ん様殿])(?<!番号)(?<!品番)(?<!型番)(?<!年代)(?<!御中)(?<!担当)|みなとみらい)"
+)
+# 番地の数の直後に続くと、番地ではなく数の範囲・量・時刻とみなすもの（「男性 20-29歳」「参加者 10-20名」「12:00」）
+_ADDR_SPACE_NUM_END = r"(?![0-9]|[歳才名人件円万度代時月日年分秒版回点位%％]|[.:][0-9])"
+_ADDR_SPACE_NOT_TOWN = (
+    r"明治|大正|昭和|平成|令和|役所|議会|区立|市立|区長|市長|資料|担当|期間|時間|営業時間|年齢|価格|定員|頁|章|節"
+    r"|番号|背番号|打順|郵便番号|電話|内線|スコア|版"
+)
+RE_ADDRESS_SPACED = re.compile(
+    rf"(?:{PREFECTURES})\s?[^\s、。,，「」()（）の]{{1,20}}?[市区町村郡](?:\s(?=(?!第)[一-龥々ぁ-んァ-ヶー]))?"
+    # 数の並びは原子グループにする（後戻りして「10-20-30代」の「10-20」で止まり、単位の歯止めを抜けないように）
+    rf"(?:[一-龥々ァ-ヶー]{{0,10}}?大?字[一-龥々ァ-ヶー]{{1,10}}{_ADDR_SP}(?>[1-9][0-9]{{0,4}}(?:{H}[0-9]{{1,4}})*)"
+    rf"{_ADDR_SPACE_NUM_END}"
+    rf"|(?!(?:{_ADDR_SPACE_NOT_TOWN}){_ADDR_SP}){_ADDR_SPACE_TOWN}{_ADDR_SP}"
+    rf"(?!(?:19|20)[0-9]{{2}}{H}[0-9]|[0-9]{{3}}{H}[0-9]{{4}}(?![0-9]))"
+    rf"(?:{NUM}(?:丁目|番地|番(?![目線]))(?:{H}?[0-9]+)*"
+    rf"|(?>[1-9][0-9]{{0,3}}(?:{H}[0-9]{{1,4}}){{1,2}}){_ADDR_SPACE_NUM_END}))"
+)
+ADDRESS_SPACED_RULE = "都道府県＋市区町村＋番地（町名と番地のあいだに空白）"
 RE_ADDRESS_NO_PREF = re.compile(
     rf"(?<![一-龥])[一-龥]{{1,5}}[市区][一-龥ぁ-んァ-ヶー]{{1,10}}(?:[0-9]+{H}[0-9]+(?:{H}[0-9]+)?|{NUM}丁目(?:{NUM}番地?)?(?:{NUM}号)?[0-9\-]*|{NUM}番地)"
 )
@@ -1713,6 +1745,7 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
             split_hits = [s for s in split_hits if not ((i := bisect_left(starts, s.end)) and max_end[i - 1] > s.start)]
         if split_hits:
             hits = _dedupe(hits + split_hits)
+    hits = _address_spaced_hits(text, header, hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
         _extend_address_tails(text, hits)
@@ -1974,6 +2007,53 @@ def _email_at_word_hits(text: str) -> list[Hit]:
         conf = Confidence.LOW if ROLE_EMAIL.match(plain) else Confidence.MEDIUM
         hits.append(Hit("email", conf, m.group(0), m.start(), m.end(), EMAIL_AT_WORD_RULE))
     return hits
+
+
+def _address_spaced_hits(text: str, header: str | None, hits: list[Hit]) -> list[Hit]:
+    """町名と番地のあいだに空白を置いた住所の検出（RE_ADDRESS_SPACED）を足した検出の並びを返す。
+    すでにある検出と重なるもの（住所なら RE_ADDRESS が拾った形、ほかの種類ならその種類の値）は足さない
+    （同じ値を二重に数えない）。ただし同じ位置から始まり町名の途中で止まった住所（「麻布十番 1-2-3」の
+    「…麻布十番」は「十番」を番地と読んだもの）は、空白の後ろの番地まで取った検出に置き換える。
+    氏名は、住所の途中から始まるもの（「港区 山田太郎様 1-2-3」）だけを重なりとみる。住所の頭から始まる氏名
+    （「宛先: 東京都千代田区丸」）は見出し語が住所まで取ったもので、_drop_false_shapes が外す。
+    足した検出は、ほかの住所と同じく近くの語で施設の所在地・人の手がかり待ちに分ける（_classify_addresses）。
+    """
+    found = []
+    replaced = set()
+    starts = None
+    for m in RE_ADDRESS_SPACED.finditer(text):
+        if starts is None:
+            spans = sorted((h.start, h.end) for h in hits if h.pii_type not in ("name", "address"))
+            starts = [s for s, _ in spans]
+            max_end = list(accumulate((e for _, e in spans), max))
+            addrs = sorted((h for h in hits if h.pii_type == "address"), key=lambda h: h.start)
+            a_starts = [h.start for h in addrs]
+            a_max_end = list(accumulate((h.end for h in addrs), max))
+            # 「山田様方 1-2-3」の「様方」は宛名を住所に入れた書き方なので、後ろに「方」が続く氏名は重なりとみない
+            name_starts = sorted(h.start for h in hits if h.pii_type == "name" and text[h.end : h.end + 1] != "方")
+        s, e = m.start(), m.end()
+        # 検出の終わりより前で始まるもののうち、終わりが検出の始まりを越えるものがあれば重なる
+        i = bisect_left(starts, e)
+        if i and max_end[i - 1] > s:
+            continue
+        k = bisect_right(name_starts, s)
+        if k < len(name_starts) and name_starts[k] < e:
+            continue
+        # 住所は、手前から始まって検出にかかるものがあれば重なり。検出の中で始まるものは同じ位置から始まり
+        # 検出の終わりより手前で終わるものだけ置き換え、ほか（範囲が丸ごと同じ列見出しの値を含む）は重なり
+        lo, hi = bisect_left(a_starts, s), bisect_left(a_starts, e)
+        if lo and a_max_end[lo - 1] > s:
+            continue
+        inner = addrs[lo:hi]
+        if any(h.start != s or h.end >= e for h in inner):
+            continue
+        replaced.update(id(h) for h in inner)
+        found.append(Hit("address", Confidence.MEDIUM, m.group(0), s, e, ADDRESS_SPACED_RULE))
+    if not found:
+        return hits
+    prefix = _header_prefix(header)
+    _classify_addresses(found, prefix + text, len(prefix))
+    return _dedupe([h for h in hits if id(h) not in replaced] + found)
 
 
 def _insurance_split_hits(text: str) -> list[Hit]:

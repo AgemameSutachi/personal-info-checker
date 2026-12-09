@@ -416,6 +416,74 @@ def test_email_column_needs_at_mark():
 
 
 @pytest.mark.parametrize(
+    "text, value",
+    [
+        ("連絡先: taro(at)example.co.jp", "taro(at)example.co.jp"),
+        ("連絡先: taro[at]example.co.jp まで", "taro[at]example.co.jp"),
+        ("連絡先: taro (at) example.co.jp", "taro (at) example.co.jp"),
+        ("taro [at] example [dot] co [dot] jp", "taro [at] example [dot] co [dot] jp"),
+        ("連絡先: taro（at）example.co.jp", "taro(at)example.co.jp"),  # 全角の括弧は NFKC で半角になる
+        ("taro{AT}example.com", "taro{AT}example.com"),
+        ("taro<at>example.com", "taro<at>example.com"),
+        ("taro（アットマーク）example.co.jp", "taro(アットマーク)example.co.jp"),
+        ("taro[あっと]example.co.jp", "taro[あっと]example.co.jp"),
+        ("taro(@)example.co.jp", "taro(@)example.co.jp"),
+        ("連絡先: taro【at】example.co.jp", "taro【at】example.co.jp"),  # 【】は NFKC でも半角の括弧にならない
+        ("taro[atmark]example.co.jp", "taro[atmark]example.co.jp"),
+        ("taro(at mark)example.co.jp", "taro(at mark)example.co.jp"),
+        ("taro（あっとまーく）example.co.jp", "taro(あっとまーく)example.co.jp"),
+        ("taro〔at〕example〔dot〕jp", "taro〔at〕example〔dot〕jp"),
+        ("連絡先: taro  (at)  example.co.jp", "taro  (at)  example.co.jp"),  # 空白2つ
+    ],
+)
+def test_email_at_word_found(text, value):
+    """迷惑メール避けに @ を括弧つきの語に書き換えたアドレスを、書いたままの値で拾う。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "email"]
+    assert [h.value for h in hits] == [value]
+    assert t[hits[0].start : hits[0].end] == value
+    assert hits[0].confidence.name == "MEDIUM"
+
+
+def test_email_at_word_role_and_mask():
+    """役割のアドレス（info など）は 低。レポートではドメインを残して伏せる。"""
+    hits = [h for h in detect(normalize("info(at)example.co.jp")) if h.pii_type == "email"]
+    assert [h.confidence.name for h in hits] == ["LOW"]
+    assert mask_value("email", "taro(at)example.co.jp") == "t***(at)example.co.jp"
+    assert mask_value("email", "taro [at] example [dot] jp") == "t*** [at] example [dot] jp"
+    assert mask_value("email", "taro(@)example.co.jp") == "t***(@)example.co.jp"
+    # 許可リストの照合・異なる値の数えでは「taro@example.co.jp」と同じ値
+    from pii_checker.userrules import normalize_allow
+
+    for v in (
+        "taro(at)example.co.jp",
+        "taro [at] example [dot] co [dot] jp",
+        "TARO【atmark】EXAMPLE.CO.JP",
+        "taro​(at)example.co.jp",  # 見えない字を含む値
+    ):
+        assert normalize_allow(v) == normalize_allow("taro@example.co.jp"), v
+    # 列見出しが「メールアドレス」の列の値とは1件にまとめる
+    hits = [h for h in detect(normalize("taro(at)example.co.jp"), "メールアドレス") if h.pii_type == "email"]
+    assert len(hits) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "look at example.com",  # 括弧の無い at は文と見分けられない
+        "foo(at)bar",  # TLD が無い
+        "obj[at] = x.value",
+        "data[at]=foo.bar.baz",  # .baz は実在しない TLD
+        "x(at)FlaxRoberta.setup",
+        "price (at) 100.5yen",
+        "taro (at)\nexample.co.jp",  # 行をまたがない
+    ],
+)
+def test_email_at_word_not_found(text):
+    assert "email" not in types_of(text)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "z@FlaxRobertaPreLayerNormLayerCollection.setup.",  # 実在しない TLD（Python の識別子）

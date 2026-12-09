@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .detectors import _INVISIBLE_CHARS
+from .detectors import _INVISIBLE_CHARS, RE_EMAIL_AT_WORD, email_at_word_plain
 from .models import Confidence
 
 try:  # Python 3.11 以降の正規表現の構文解析（形を調べるだけに使う）
@@ -61,6 +61,7 @@ DEFAULT_CONFIDENCE = Confidence.MEDIUM
 # 許可リストの照合で除く文字（空白・ハイフンの仲間・括弧）。電話番号の「03-1234-5678」「(03)1234-5678」を同じに扱う
 # 字の後ろの異体字セレクタ・見えない書式の字（detectors._RE_SELECTOR と同じ範囲）も除き、「山崎＋印＋太郎」を「山崎太郎」と同じに扱う
 _RE_ALLOW_STRIP = re.compile(r"[\s\-‐‑‒–—―ー−()" + _INVISIBLE_CHARS + "]")
+_RE_INVISIBLE_ONLY = re.compile("[" + _INVISIBLE_CHARS + "]")
 # 氏名の検出値に付く敬称（「山田太郎様」を許可リストの「山田太郎」と同じに扱う）
 _RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|君|くん|ちゃん)$")
 
@@ -101,8 +102,14 @@ class UserRule:
 
 
 def normalize_allow(value: str) -> str:
-    """許可リストの照合に使う形（全角→半角・空白とハイフンと括弧を除く・英字は小文字）。"""
+    """許可リストの照合に使う形（全角→半角・空白とハイフンと括弧を除く・英字は小文字）。
+
+    @ を括弧つきの語に書き換えたアドレス（「taro(at)example.jp」）は「taro@example.jp」と同じ形にする。
+    """
     v = unicodedata.normalize("NFKC", str(value))
+    bare = _RE_INVISIBLE_ONLY.sub("", v).strip()  # 検出の値は見えない字を含むことがある
+    if RE_EMAIL_AT_WORD.fullmatch(bare):
+        v = email_at_word_plain(bare)
     return _RE_ALLOW_STRIP.sub("", v).lower()
 
 

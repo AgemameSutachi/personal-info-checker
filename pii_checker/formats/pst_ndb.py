@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import struct
 import zlib
+from array import array
+from bisect import bisect_right
+from collections import OrderedDict
 from typing import BinaryIO, Iterator
 
 from .pst import _COMPRESSIBLE
@@ -30,6 +33,12 @@ _FIXED_HEAP_TYPES = {0x0005, 0x0006, 0x0007, 0x0014, 0x0040, 0x0048}
 
 _MAX_TREE_LEVEL = 8  # B 木の深さの上限（実物は 2〜4 段）
 _MAX_BLOCK_LEVEL = 2  # XXBLOCK まで
+# 覚えておく BBT のページの元の大きさの合計。葉は 512 バイトのページなら 2,048 枚（ほどいた形で版により 6〜12MB）。
+# 中間のページは葉の 20〜170 分の 1 しかないので別に多めに覚え、引く順が乱れても読み直すのが葉の1枚で済むようにする
+# （512 バイトのページなら 16,384 枚＝版 23 でブロック 650 万個分の索引。配列にほどいて 2〜12MB。
+# それより大きい PST は、乱れた順で引くと中間も読み直す。結果は同じで少し遅くなるだけ）
+_LEAF_CACHE_BYTES = 1 << 20
+_INNER_CACHE_BYTES = 8 << 20
 
 
 class PstFormatError(ValueError):
@@ -61,12 +70,26 @@ class PstFile:
             nbt_ib, bbt_ib = struct.unpack_from("<I", head, 0xBC)[0], struct.unpack_from("<I", head, 0xC4)[0]
         else:
             nbt_ib, bbt_ib = struct.unpack_from("<Q", head, 0xE0)[0], struct.unpack_from("<Q", head, 0xF0)[0]
-        # nid → (データの bid, サブノードの bid, 親の nid)
-        self.nbt: dict[int, tuple[int, int, int]] = {}
-        # bid → (位置, 大きさ, 戻した後の大きさ)
-        self.bbt: dict[int, tuple[int, int, int]] = {}
+        # ノードの一覧（nid・データの bid・サブノードの bid・親の nid）。フォルダとメールを数え上げるので全部読むが、
+        # 数十 GB の PST でも小さく収まるよう、dict でなく詰めた配列に持つ（1件 24 バイト。dict は 230 バイトほど）
+        self._nids, self._bd, self._bs, self._parent = array("I"), array("Q"), array("Q"), array("I")
         self._walk(nbt_ib, 0x81, self._nbt_leaf, 0, set())
-        self._walk(bbt_ib, 0x80, self._bbt_leaf, 0, set())
+        self._sort_nodes()
+        # ブロックの一覧（BBT）は全部を読まず、引くたびに根から辿る（辿ったページは数を限って覚える）
+        self._bbt_root = bbt_ib
+        self._leaves: OrderedDict[int, tuple] = OrderedDict()
+        self._inner: OrderedDict[int, tuple] = OrderedDict()
+        self._leaf_max = max(64, _LEAF_CACHE_BYTES // self.page)
+        self._inner_max = max(64, _INNER_CACHE_BYTES // self.page)
+        self._leaf: dict[int, tuple[int, int, int]] = {}  # 最後に引いた葉のページ（続けて引く bid は近いことが多い）
+        self._bbt_page(bbt_ib)  # 根のページだけは開くときに確かめる
+
+    def node_count(self) -> int:
+        return len(self._nids)
+
+    def iter_nodes(self) -> Iterator[tuple[int, int, int, int]]:
+        """ノードを nid の順に (nid, データの bid, サブノードの bid, 親の nid) で返す。"""
+        return zip(self._nids, self._bd, self._bs, self._parent)
 
     # --- ページと B 木 ---
     def _read_at(self, ib: int, n: int) -> bytes:
@@ -78,10 +101,8 @@ class PstFile:
             raise PstFormatError(f"読み切れなかった（位置 {ib:#x}）")
         return data
 
-    def _walk(self, ib: int, ptype: int, leaf, depth: int, seen: set[int]) -> None:
-        if depth > _MAX_TREE_LEVEL or ib in seen:
-            raise PstFormatError("B 木が深すぎるか、輪になっている")
-        seen.add(ib)
+    def _page(self, ib: int, ptype: int) -> tuple[bytes, int, int, int]:
+        """B 木のページを読んで確かめ、(ページ, 項の数, 項の大きさ, 段) を返す。"""
         p = self._read_at(ib, self.page)
         # 項の数などの位置と、後ろの見出し（ページの型）の位置。4K のページは間に詰め物が 8 バイトある。
         # ANSI は後ろの見出しが 12 バイトで、項の数の後ろに詰め物が無い
@@ -94,6 +115,13 @@ class PstFile:
             c_ent, c_max, cb_ent, level = p[meta], p[meta + 1], p[meta + 2], p[meta + 3]
         if not cb_ent or c_ent > c_max or c_ent * cb_ent > meta:
             raise PstFormatError(f"B 木のページの項の数がおかしい（位置 {ib:#x}）")
+        return p, c_ent, cb_ent, level
+
+    def _walk(self, ib: int, ptype: int, leaf, depth: int, seen: set[int]) -> None:
+        if depth > _MAX_TREE_LEVEL or ib in seen:
+            raise PstFormatError("B 木が深すぎるか、輪になっている")
+        seen.add(ib)
+        p, c_ent, cb_ent, level = self._page(ib, ptype)
         for i in range(c_ent):
             off = i * cb_ent
             if level > 0:
@@ -105,22 +133,82 @@ class PstFile:
 
     def _nbt_leaf(self, p: bytes, off: int) -> None:
         nid, bid_data, bid_sub, parent = struct.unpack_from(f"<{self._id * 3}I", p, off)
-        self.nbt[nid & 0xFFFFFFFF] = (bid_data, bid_sub, parent)
+        self._nids.append(nid & 0xFFFFFFFF)
+        self._bd.append(bid_data)
+        self._bs.append(bid_sub)
+        self._parent.append(parent)
 
-    def _bbt_leaf(self, p: bytes, off: int) -> None:
-        if self.big:
-            bid, ib, cb, cb_inflated = struct.unpack_from("<QQHH", p, off)
+    def _sort_nodes(self) -> None:
+        """ノードを nid の順にし、同じ nid は後に読んだものだけ残す（実物の B 木は初めから並んでいる）。"""
+        n = self._nids
+        if all(a < b for a, b in zip(n, n[1:])):
+            return
+        order = sorted(range(len(n)), key=n.__getitem__)  # 安定な並べ替えなので、同じ nid は読んだ順のまま
+        keep = [i for j, i in enumerate(order) if j + 1 == len(order) or n[order[j + 1]] != n[i]]
+        cols = (self._nids, self._bd, self._bs, self._parent)
+        self._nids, self._bd, self._bs, self._parent = (array(c.typecode, [c[i] for i in keep]) for c in cols)
+
+    def _bbt_page(self, ib: int) -> tuple:
+        """BBT のページを (鍵の並び, 値の並び, 段) にほどいて返す（最近のものは葉と中間で別々に覚えておく）。
+
+        値は、葉なら (位置, 大きさ, 戻した後の大きさ)、中間なら子のページの位置。
+        """
+        for cache in (self._inner, self._leaves):
+            hit = cache.get(ib)
+            if hit is not None:
+                cache.move_to_end(ib)
+                return hit
+        p, c_ent, cb_ent, level = self._page(ib, 0x80)
+        offs = range(0, c_ent * cb_ent, cb_ent)
+        keys = tuple(struct.unpack_from(f"<{self._id}", p, off)[0] & ~1 for off in offs)
+        if any(a > b for a, b in zip(keys, keys[1:])):
+            raise PstFormatError(f"B 木のページの鍵が並んでいない（位置 {ib:#x}）")
+        if level > 0:
+            # BTENTRY は鍵・bid・ib の順。数が多く覚えるので、詰めた配列にする
+            vals = array("Q", (struct.unpack_from(f"<{self._id}", p, off + 2 * self._id_size)[0] for off in offs))
+            hit = (array("Q", keys), vals, level)
+            cache, limit = self._inner, self._inner_max
         else:
-            bid, ib, cb = struct.unpack_from(f"<{self._id * 2}H", p, off)
-            cb_inflated = cb
-        self.bbt[bid & ~1] = (ib, cb, cb_inflated)
+            if self.big:
+                rows = tuple(struct.unpack_from("<8xQHH", p, off) for off in offs)
+            else:
+                # 圧縮の無い版は、戻した後の大きさが元の大きさと同じ
+                rows = tuple(
+                    (ib_, cb, cb) for _bid, ib_, cb in (struct.unpack_from(f"<{self._id * 2}H", p, off) for off in offs)
+                )
+            hit = (keys, rows, level)
+            cache, limit = self._leaves, self._leaf_max
+        cache[ib] = hit
+        if len(cache) > limit:
+            cache.popitem(last=False)
+        return hit
+
+    def _bbt_find(self, bid: int) -> tuple[int, int, int]:
+        """bid のブロックの (位置, 大きさ, 戻した後の大きさ) を、BBT を根から辿って探す。"""
+        key = bid & ~1
+        hit = self._leaf.get(key)
+        if hit is not None:
+            return hit
+        ib = self._bbt_root
+        for _depth in range(_MAX_TREE_LEVEL + 1):
+            keys, vals, level = self._bbt_page(ib)
+            # 鍵がこの bid 以下の最後の項（同じ鍵が重なっていれば後のもの）
+            i = bisect_right(keys, key) - 1
+            if i < 0:
+                break
+            if level == 0:
+                if keys[i] != key:
+                    break
+                self._leaf = dict(zip(keys, vals))  # 同じ鍵が重なっていれば後のもの（上と同じ）
+                return vals[i]
+            ib = vals[i]
+        else:
+            raise PstFormatError("B 木が深すぎるか、輪になっている")
+        raise PstFormatError(f"ブロック {bid:#x} が見つからない")
 
     # --- ブロック ---
     def _raw_block(self, bid: int) -> bytes:
-        try:
-            ib, cb, cb_inflated = self.bbt[bid & ~1]
-        except KeyError:
-            raise PstFormatError(f"ブロック {bid:#x} が見つからない") from None
+        ib, cb, cb_inflated = self._bbt_find(bid)
         data = self._read_at(ib, cb)
         if cb_inflated != cb:
             # 戻した大きさは BBT の値（16 ビット）までに抑え、それより大きく膨らむものは壊れているとみなす
@@ -170,10 +258,7 @@ class PstFile:
         """データの bid の全体の大きさ（見出しの自己申告でなく、BBT の外部ブロックの大きさの合計）。"""
         total = 0
         for b in self._walk_data(bid, 0, set()):
-            try:
-                total += self.bbt[b & ~1][2]
-            except KeyError:
-                raise PstFormatError(f"ブロック {b:#x} が見つからない") from None
+            total += self._bbt_find(b)[2]
         return total
 
     def subnodes(self, bid_sub: int, level: int = 0, seen: set[int] | None = None) -> dict[int, tuple[int, int]]:

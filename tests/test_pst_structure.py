@@ -387,7 +387,7 @@ def test_compressed_block_cannot_inflate_beyond_its_size():
     pst = pst_ndb.PstFile.__new__(pst_ndb.PstFile)
     pst.f = io.BytesIO(b"\x00" * 16 + bomb)
     pst.size = 16 + len(bomb)
-    pst.bbt = {4: (16, len(bomb), 4096)}
+    pst._bbt_find = lambda bid: (16, len(bomb), 4096)
     with pytest.raises(pst_ndb.PstFormatError):
         pst._raw_block(4)
 
@@ -405,3 +405,128 @@ def test_reader_rejects_loops_and_out_of_file_pointers(tmp_path):
     struct.pack_into("<Q", data, 0xE0, len(data) + 4096)
     with pytest.raises(pst_ndb.PstFormatError):
         pst_ndb.PstFile(io.BytesIO(bytes(data)), 23, 0)
+
+
+def _read_all_blocks(pst) -> list[bytes]:
+    out = []
+    for _nid, bd, bs, _parent in pst.iter_nodes():
+        out.extend(pst.iter_blocks(bd))
+        for sbd, _sbs in pst.subnodes(bs).values():
+            out.extend(pst.iter_blocks(sbd))
+    return out
+
+
+@pytest.mark.parametrize("version", [14, 23, 36])
+def test_block_list_is_looked_up_through_the_tree_with_bounded_cache(version):
+    import io
+
+    # ブロックの一覧は全部を読まずに B 木を辿って引く。覚えるページを1枚にしても、全部のブロックを同じに読める
+    msgs = [_mail(f"{i} 通目の本文") for i in range(600)]
+    msgs[5].attachments = [Attachment("a.txt", b"x" * 30000)]
+    data = build_pst([Folder("受信トレイ", msgs)], version, 0)
+    pst = pst_ndb.PstFile(io.BytesIO(data), version, 0)
+    assert pst.node_count() > 600
+    assert pst._bbt_page(pst._bbt_root)[2] >= 1  # BBT が2段以上ある（1段だと辿る所を確かめていない）
+    want = _read_all_blocks(pst)
+    small = pst_ndb.PstFile(io.BytesIO(data), version, 0)
+    small._leaf_max = small._inner_max = 1
+    assert _read_all_blocks(small) == want
+    assert len(small._leaves) == 1 and len(small._inner) == 1
+    with pytest.raises(pst_ndb.PstFormatError, match="見つからない"):
+        pst._raw_block(0x7FFFFFF0)
+
+
+def test_block_lookup_in_random_order_rereads_at_most_one_leaf():
+    import io
+    import random
+
+    # 引く順が bid の順と合わなくても、中間のページは覚えているので、葉を覚える枠が小さくても読み直すのは葉の1枚だけ
+    data = build_pst([Folder("受信トレイ", [_mail(f"{i}") for i in range(3000)])], 23, 0)
+    pst = pst_ndb.PstFile(io.BytesIO(data), 23, 0)
+    pst._leaf_max = 4
+    bids = [bd for _n, bd, _s, _p in pst.iter_nodes()]
+    random.Random(1).shuffle(bids)
+    reads = []
+    orig = pst._page
+    pst._page = lambda ib, ptype: reads.append(ib) or orig(ib, ptype)
+    for bd in bids:
+        pst._leaf = {}  # 最後の葉の近道を使わせない
+        pst._bbt_find(bd)
+    assert len(pst._inner) > 1, "中間のページが2枚以上ある大きさで確かめる"
+    assert len(reads) <= len(bids) + len(pst._inner), (len(reads), len(bids))
+
+
+def test_bbt_loop_is_stopped():
+    import io
+
+    # 中間のページの子を自分自身に向けても、深さの上限で止まる
+    data = bytearray(build_pst([Folder("受信トレイ", [_mail(f"{i}") for i in range(300)])], 23, 0))
+    root = struct.unpack_from("<Q", data, 0xF0)[0]
+    assert data[root + 491] >= 1
+    for i in range(data[root + 488]):
+        struct.pack_into("<Q", data, root + i * 24 + 16, root)
+    pst = pst_ndb.PstFile(io.BytesIO(bytes(data)), 23, 0)
+    with pytest.raises(pst_ndb.PstFormatError, match="輪"):
+        pst._bbt_find(next(pst.iter_nodes())[1])
+
+
+def test_broken_bbt_page_fails_only_items_under_it(tmp_path):
+    # BBT の根より下のページが1枚壊れていても、そのページを引く項目だけが読めず、残りは構造で読む
+    msgs = [_mail(f"連絡先 090-1234-{i:04d}") for i in range(200)]
+    data = bytearray(build_pst([Folder("受信トレイ", msgs)], 23, 0))
+    root = struct.unpack_from("<Q", data, 0xF0)[0]
+    assert data[root + 491] >= 1 and data[root + 488] >= 3
+    child = struct.unpack_from("<Q", data, root + 24 + 16)[0]
+    data[child + 496] = 0  # 2つ目の子のページの印を壊す
+    item = _top(_scan(tmp_path, bytes(data)))
+    assert item.status == Status.PARTIAL, item.reason
+    assert item.method.startswith("構造を読んで"), item.method
+    n = int(item.reason.split("うち ")[1].split(" 件の項目")[0])
+    assert 0 < n < 50, item.reason
+    assert "phone" in _types(item)
+
+
+def test_opening_large_pst_does_not_hold_node_or_block_list_in_dict():
+    import io
+    import tracemalloc
+
+    # 陽性対照つき: 1万通の PST で、メールのブロックだけでも dict に持つと 2MB ほどになるが、開いた読み手は
+    # ノードもブロックも dict に持たないので 1MB 未満（前の版はノードの dict だけで 2MB を超えた）
+    data = build_pst([Folder("受信トレイ", [_mail(f"{i}") for i in range(10000)])], 23, 0)
+    tracemalloc.start()
+    try:
+        pst = pst_ndb.PstFile(io.BytesIO(data), 23, 0)
+        opened, _ = tracemalloc.get_traced_memory()
+        blocks = {b: pst._bbt_find(b) for _n, b, _s, _p in pst.iter_nodes()}
+        with_dict, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(blocks) >= 10000
+    assert opened < 1_000_000 < with_dict - opened, (opened, with_dict)
+
+
+def test_unsorted_bbt_page_is_rejected():
+    import io
+
+    data = bytearray(build_pst([Folder("受信トレイ", [_mail(f"{i}") for i in range(3)])]))
+    bbt_ib = struct.unpack_from("<Q", data, 0xF0)[0]
+    assert data[bbt_ib + 488] >= 2  # 葉の項が2つ以上ある1枚の根
+    first, second = struct.unpack_from("<Q", data, bbt_ib)[0], struct.unpack_from("<Q", data, bbt_ib + 24)[0]
+    struct.pack_into("<Q", data, bbt_ib, second)
+    struct.pack_into("<Q", data, bbt_ib + 24, first)
+    with pytest.raises(pst_ndb.PstFormatError, match="並んでいない"):
+        pst_ndb.PstFile(io.BytesIO(bytes(data)), 23, 0)
+
+
+def test_node_list_is_sorted_and_later_duplicate_wins():
+    from array import array
+
+    pst = _bare_reader(False)
+    pst._nids, pst._bd, pst._bs, pst._parent = (
+        array("I", [9, 3, 9, 1]),
+        array("Q", [1, 2, 3, 4]),
+        array("Q", [0, 0, 0, 0]),
+        array("I", [0, 0, 0, 0]),
+    )
+    pst._sort_nodes()
+    assert list(pst.iter_nodes()) == [(1, 4, 0, 0), (3, 2, 0, 0), (9, 3, 0, 0)]

@@ -209,6 +209,22 @@ def test_variant_kanji_big_endian_not_counted_twice(tmp_path):
     assert item.finding_counts.get("address") == 1, item.finding_counts
 
 
+IVS_BODY = "山崎" + chr(0xE0100) + " 太郎様\n住所：葛" + chr(0xE0100) + "飾区立石9-9-9\n"  # 異体字セレクタ（IVS）
+
+
+@pytest.mark.parametrize("enc", ["utf-16-le", "utf-8"])
+def test_ivs_runs_not_cut(enc, tmp_path):
+    """字の後ろの異体字セレクタで並びが切れず、氏名・住所が元の字のまま拾える。"""
+    got = set(textdecode.iter_strings(_binary_with(IVS_BODY.encode(enc))))
+    assert IVS_BODY.splitlines()[0] in got, got
+    assert IVS_BODY.splitlines()[1] in got, got
+    p = tmp_path / "record.xdt"
+    p.write_bytes(_binary_with(IVS_BODY.encode(enc)))
+    item = scan_file(str(p), ScanOptions(temp_dir=str(tmp_path))).items[0]
+    assert item.finding_counts.get("name") == 1, item.finding_counts
+    assert item.finding_counts.get("address") == 1, item.finding_counts
+
+
 def test_unknown_binary_reports_variant_kanji(tmp_path):
     p = tmp_path / "record.xdt"
     p.write_bytes(_binary_with(VARIANT_BODY.encode("utf-16-le")))

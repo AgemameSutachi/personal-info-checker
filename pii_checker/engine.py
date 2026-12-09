@@ -123,7 +123,8 @@ RE_ORG_TAIL = re.compile(
 
 def _person_like_value(v: str) -> bool:
     """値が人の名前の形（よくある姓＋名）で、社名の末尾の字で終わらないか。"""
-    s = detectors.fold_variants(v.strip())  # 「山﨑」「髙橋」も姓の一覧の字で比べる
+    # 「山﨑」「髙橋」・異体字セレクタの付いた「山崎」も姓の一覧の字で比べる
+    s = detectors.fold_variants(detectors.strip_selectors(v.strip())[0])
     return bool(RE_PERSON_LIKE_VALUE.fullmatch(s)) and not RE_ORG_TAIL.search(s)
 
 

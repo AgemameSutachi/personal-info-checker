@@ -164,6 +164,26 @@ RE_PHONE_BARE = re.compile(rf"{NOT_DIGIT_BEFORE}0[1-9][0-9]{{8,9}}{NOT_DIGIT_AFT
 RE_EMAIL = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,24}(?![A-Za-z])"
 )
+# 迷惑メール避けに @ を括弧つきの語に書き換えたアドレス「taro(at)example.co.jp」「taro [at] example [dot] co [dot] jp」
+# 「taro(アットマーク)example.co.jp」「taro【atmark】example.co.jp」。括弧は NFKC 後の半角（全角の（）は寄せてある）と
+# 【】〔〕。括弧の無い「taro at example.com」は「look at example.com」と見分けられないので拾わない
+# （Rust 版には無く、_detect_plain で両方の経路の後に足す）。空白は行をまたがない2つまで
+_AT_OPEN = r"[\[({<【〔]"
+_AT_CLOSE = r"[\])}>】〕]"
+_AT_SP = r"[ \t]{0,2}"
+_AT_WORDS = r"at[ \t]?mark|at|@|アット(?:マーク)?|あっと(?:まーく)?"
+_AT_WORD_SEP = rf"{_AT_SP}{_AT_OPEN}{_AT_SP}(?:{_AT_WORDS}){_AT_SP}{_AT_CLOSE}{_AT_SP}"
+_DOT_WORD_SEP = rf"(?:\.|{_AT_SP}{_AT_OPEN}{_AT_SP}(?:dot|ドット|どっと){_AT_SP}{_AT_CLOSE}{_AT_SP})"
+RE_EMAIL_AT_WORD = re.compile(
+    rf"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{{1,64}}{_AT_WORD_SEP}[A-Za-z0-9\-]{{1,63}}"
+    rf"(?:{_DOT_WORD_SEP}[A-Za-z0-9\-]{{1,63}})*{_DOT_WORD_SEP}[A-Za-z]{{2,24}}(?![A-Za-z])",
+    re.I,
+)
+# 本文に括弧つきの at が無ければ上の式を通さない（ほとんどの本文はここで済む）
+_RE_AT_WORD_HINT = re.compile(rf"{_AT_OPEN}{_AT_SP}(?:{_AT_WORDS}){_AT_SP}{_AT_CLOSE}", re.I)
+_RE_AT_WORD_SEP = re.compile(_AT_WORD_SEP, re.I)
+_RE_AT_WORD_PLAIN = re.compile(rf"{_AT_WORD_SEP}|{_DOT_WORD_SEP}", re.I)
+EMAIL_AT_WORD_RULE = "メールアドレスの形（@ を (at) などに書き換えたもの）"
 RE_POSTAL_MARK = re.compile(rf"〒\s?[0-9]{{3}}{H}?[0-9]{{4}}{NOT_DIGIT_AFTER}")
 # 「郵便番号 100-0005」（〒の印の代わりに語で書く）。値は7桁の部分
 RE_POSTAL_LABEL = re.compile(rf"郵便番号[\s:：]{{0,3}}([0-9]{{3}}{H}?[0-9]{{4}}){NOT_DIGIT_AFTER}")
@@ -1648,6 +1668,10 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
     hits = _detect_rust(text, header) if _RUST is not None else None
     if hits is None:
         hits = _detect_py(text, header)
+    if _RE_AT_WORD_HINT.search(text):
+        at_hits = _email_at_word_hits(text)
+        if at_hits:  # 列見出しが「メール」の値と重なれば1件にまとめる
+            hits = _dedupe(hits + at_hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
     if text is not original:
@@ -1851,6 +1875,29 @@ def _email_domain_plausible(value: str) -> bool:
     if tld.istitle() and len(tld) > 1 and _RE_CAMEL.search(local):
         return False
     return not (tld.istitle() and "." in head and head == head.lower())
+
+
+def email_at_word_plain(value: str) -> str:
+    """「taro [at] example [dot] jp」を「taro@example.jp」に戻す（ドメインの確かめと役割のアドレスの判定に使う）。"""
+
+    def sep(m: re.Match) -> str:
+        # 「.」か、括弧で囲んだ dot・ドット・どっとなら「.」。ほか（括弧で囲んだ at の仲間）は「@」
+        word = m.group().strip(" \t[](){}<>【】〔〕").lower()
+        return "." if word == "." or word.startswith(("dot", "ド", "ど")) else "@"
+
+    return _RE_AT_WORD_PLAIN.sub(sep, value)
+
+
+def _email_at_word_hits(text: str) -> list[Hit]:
+    """@ を括弧つきの語に書き換えたアドレスの検出（RE_EMAIL_AT_WORD）。ドメインが実在しうる形のものだけ。"""
+    hits = []
+    for m in RE_EMAIL_AT_WORD.finditer(text):
+        plain = email_at_word_plain(m.group(0))
+        if not _email_domain_plausible(plain):
+            continue
+        conf = Confidence.LOW if ROLE_EMAIL.match(plain) else Confidence.MEDIUM
+        hits.append(Hit("email", conf, m.group(0), m.start(), m.end(), EMAIL_AT_WORD_RULE))
+    return hits
 
 
 def _email_before_identifier(text: str, h: Hit) -> bool:
@@ -2450,11 +2497,15 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
             if _RE_NAME_EN_ORG_TAIL_WEAK.search(h.value):
                 h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_EN_ORG_TAIL_NOTE)
         elif h.pii_type == "email":
-            if not _email_domain_plausible(h.value):
+            if h.rule == EMAIL_AT_WORD_RULE:
+                pass  # ドメインは _email_at_word_hits で @ と . に戻して確かめてある
+            elif not _email_domain_plausible(h.value):
                 h = _email_trim_tail(h)
                 if h is None:
                     continue
-            if _email_before_identifier(text, h):
+                if _email_before_identifier(text, h):
+                    continue
+            elif _email_before_identifier(text, h):
                 continue
         elif h.pii_type == "credit_card":
             if (
@@ -2717,6 +2768,9 @@ def mask_value(pii_type: str, value: str) -> str:
     if not v:
         return v
     if pii_type == "email":
+        at = _RE_AT_WORD_SEP.search(v)  # 「taro(at)example.jp」「taro(@)example.jp」は「t***(at)example.jp」
+        if at and at.start() > 0:
+            return v[:1] + "***" + v[at.start() :]
         local, _, domain = v.partition("@")
         return (local[:1] + "***@" + domain) if domain else v[:1] + "***"
     if pii_type == "postal_code":

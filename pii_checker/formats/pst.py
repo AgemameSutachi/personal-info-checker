@@ -361,7 +361,7 @@ def _scan_structured(ctx: ScanContext, blob: Blob, col: Collector, depth: int, v
     with blob.open() as f:
         pst = PstFile(f, version, crypt)
         folders: dict[int, str] = {}
-        for nid, (bd, bs, _parent) in pst.nbt.items():
+        for nid, bd, bs, _parent in pst.iter_nodes():
             if nid & 0x1F in (_NID_NORMAL_FOLDER, _NID_SEARCH_FOLDER):
                 try:
                     props = read_pc(pst, bd, bs)
@@ -371,7 +371,7 @@ def _scan_structured(ctx: ScanContext, blob: Blob, col: Collector, depth: int, v
                 except _PARSE_ERRORS:
                     failed += 1
         counts: dict[tuple[int, int], int] = {}
-        for nid, (bd, bs, parent) in sorted(pst.nbt.items()):
+        for nid, bd, bs, parent in pst.iter_nodes():  # nid の順
             kind = nid & 0x1F
             try:
                 if kind in (_NID_MESSAGE, _NID_ASSOC):

@@ -504,6 +504,10 @@ def test_email_at_word_not_found(text):
         # 2段目が com・org などで後ろが国の2文字なら続き
         ("宛先 me@example。com。au まで", "me@example。com。au"),
         ("me@example。org。uk", "me@example。org。uk"),
+        # 途中のラベルが実在の最上位の語（softbank・google・osaka）でも、そこで切らない
+        ("taro@i。softbank。jp", "taro@i。softbank。jp"),
+        ("taro@mail。google。com", "taro@mail。google。com"),
+        ("taro@pref。osaka。jp。よろしく", "taro@pref。osaka。jp"),
     ],
 )
 def test_email_kuten_found(text, value):

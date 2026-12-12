@@ -2463,6 +2463,9 @@ def _email_kuten_hits(text: str) -> list[Hit]:
 _KUTEN_SECOND_LEVEL = frozenset("co ne or ac go ed lg gr ad".split())
 # 後ろが国の2文字のときだけ続きとみる2段目（「example。com。au」「example。org。uk」）
 _KUTEN_SECOND_LEVEL_CC = frozenset("com net org gov edu".split())
+# 「。語」の手前だけでアドレスが終わったとみてよい最後のラベル（国の2文字とこれら）。google・softbank・osaka など
+# 実在する最上位の語でも、ほかは「i。softbank。jp」「mail。google。com」の途中のラベルとみる
+_KUTEN_END_LABELS = frozenset("com net org gov edu mil int info biz".split())
 
 
 def _email_kuten_trim(value: str, after: str = "") -> str | None:
@@ -2491,6 +2494,10 @@ def _email_kuten_trim(value: str, after: str = "") -> str | None:
             or (
                 "." in head_plain.rpartition("@")[2]
                 and head_plain.rpartition(".")[2].lower() not in _KUTEN_SECOND_LEVEL
+                and (
+                    len(head_plain.rpartition(".")[2]) == 2
+                    or head_plain.rpartition(".")[2].lower() in _KUTEN_END_LABELS
+                )
                 and not (
                     # 手前も「。」で区切ったもの（「example.com。in the」の英語まで伸ばさない）
                     head[max(head.rfind("。"), head.rfind(".")) :][:1] == "。"

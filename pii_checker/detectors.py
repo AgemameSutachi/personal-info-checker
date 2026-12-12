@@ -224,6 +224,20 @@ RE_POSTAL_MARK_SPACED = re.compile(rf"〒{_POSTAL_SP}{{0,3}}([0-9]{{3}}{_POSTAL_
 RE_KANJI_POSTAL_MARK_SPACED = re.compile(
     rf"〒{_POSTAL_SP}{{0,3}}({_KD}{{3}}{_POSTAL_SPACED_SEP}{_KD}{{4}})(?!{_NOT_KD_AROUND})"
 )
+# 「郵便番号 100 0001」「郵便番号：一〇〇 - 〇〇〇一」（語の後の郵便番号で、区切りに空白を入れたもの）。値は7桁の部分。
+# 区切りに空白の無い形は RE_POSTAL_LABEL・RE_KANJI_POSTAL_LABEL が拾うので _postal_spaced_hits で外す。
+# 後ろに空白と、4桁で終わる数（後ろが空白・改行・「、」「。」・数字の続かない「,」「.」・本文の終わり）が続くもの
+# （「郵便番号 100 0001 2345」）は、空白で区切った長い数の並びの途中とみて外す（電話・年・日付・階数・番地が続く
+# 「郵便番号 100 0001 0120-123-456」「郵便番号 100 0001 2024年」「郵便番号 100 0001 2024.4.1」「郵便番号 100 0001 2階」は拾う）
+_POSTAL_RUN_END = r"(?:\s|$|[、。]|[,.](?![0-9]))"
+RE_POSTAL_LABEL_SPACED = re.compile(
+    rf"郵便番号[\s:：]{{0,3}}([0-9]{{3}}{_POSTAL_SPACED_SEP}[0-9]{{4}}){NOT_DIGIT_AFTER}"
+    rf"(?!{_POSTAL_SP}{{1,3}}[0-9]{{4}}{_POSTAL_RUN_END})"
+)
+RE_KANJI_POSTAL_LABEL_SPACED = re.compile(
+    rf"郵便番号[\s:：]{{0,3}}({_KD}{{3}}{_POSTAL_SPACED_SEP}{_KD}{{4}})(?!{_NOT_KD_AROUND})"
+    rf"(?!{_POSTAL_SP}{{1,3}}{_KD}{{4}}{_POSTAL_RUN_END})"
+)
 # 列の値が郵便番号だけ（fullmatch で使う）。「〒一〇〇 〇〇〇一」のように空白を入れた形も含める
 RE_KANJI_POSTAL_ONLY = re.compile(rf"〒?\s?{_POSTAL_SP}{{0,2}}{_KD}{{3}}{_POSTAL_SPACED_SEP}{_KD}{{4}}")
 RE_KANJI_POSTAL_LABEL = re.compile(rf"郵便番号[\s:：]{{0,3}}({_KD}{{3}}{H}?{_KD}{{4}})(?!{_NOT_KD_AROUND})")
@@ -2341,23 +2355,36 @@ def _kanji_number_hits(text: str) -> list[Hit]:
 
 
 def _postal_spaced_hits(text: str) -> list[Hit]:
-    """「〒」の後の郵便番号で、空白を入れたもの（「〒100 - 0001」「〒100 0001」「〒  100-0001」）を拾う。
+    """「〒」・「郵便番号」の語の後の郵便番号で、空白を入れたもの（「〒100 - 0001」「〒100 0001」「〒  100-0001」
+    「郵便番号 100 0001」）を拾う。
 
-    算用数字と漢数字の両方を見る。区切りに空白が無く「〒」の後の空白が1つまでの形（既存の式が拾う）は外す。漢数字の頭3桁が「〇〇〇」のものは、
-    空白の無い形と同じく書式の見本として外す。
+    算用数字と漢数字の両方を見る。区切りに空白が無く「〒」の後の空白が1つまでの形・区切りに空白の無い「郵便番号」の語の形
+    （既存の式が拾う）は外す。漢数字の頭3桁が「〇〇〇」のものは、空白の無い形と同じく書式の見本として外す。
+    値は既存の式に合わせ、「〒」の形は「〒」から、「郵便番号」の語の形は7桁の部分だけにする。
     """
     hits = []
-    for pattern, rule in (
-        (RE_POSTAL_MARK_SPACED, "〒＋7桁（空白つき）"),
-        (RE_KANJI_POSTAL_MARK_SPACED, "〒＋漢数字の7桁（空白つき）"),
-    ):
-        for m in pattern.finditer(text):
-            if m.group(1).startswith("〇〇〇"):
-                continue
-            # 区切りに空白が無く「〒」の後の空白が1つまでの形（「〒100-0001」「〒 100-0001」）は既存の式が拾う
-            if m.start(1) - m.start() <= 2 and not _RE_POSTAL_SP.search(m.group(1)):
-                continue
-            hits.append(Hit("postal_code", Confidence.MEDIUM, m.group(0), m.start(), m.end(), rule))
+    if "〒" in text:
+        for pattern, rule in (
+            (RE_POSTAL_MARK_SPACED, "〒＋7桁（空白つき）"),
+            (RE_KANJI_POSTAL_MARK_SPACED, "〒＋漢数字の7桁（空白つき）"),
+        ):
+            for m in pattern.finditer(text):
+                if m.group(1).startswith("〇〇〇"):
+                    continue
+                # 区切りに空白が無く「〒」の後の空白が1つまでの形（「〒100-0001」「〒 100-0001」）は既存の式が拾う
+                if m.start(1) - m.start() <= 2 and not _RE_POSTAL_SP.search(m.group(1)):
+                    continue
+                hits.append(Hit("postal_code", Confidence.MEDIUM, m.group(0), m.start(), m.end(), rule))
+    if "郵便番号" in text:
+        for pattern, rule in (
+            (RE_POSTAL_LABEL_SPACED, "郵便番号の語＋7桁（空白つき）"),
+            (RE_KANJI_POSTAL_LABEL_SPACED, "郵便番号の語＋漢数字の7桁（空白つき）"),
+        ):
+            for m in pattern.finditer(text):
+                # 区切りに空白の無い形（「郵便番号 100-0001」）は既存の式が拾う
+                if m.group(1).startswith("〇〇〇") or not _RE_POSTAL_SP.search(m.group(1)):
+                    continue
+                hits.append(Hit("postal_code", Confidence.MEDIUM, m.group(1), m.start(1), m.end(1), rule))
     return hits
 
 
@@ -2423,7 +2450,7 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
     kanji_hits = _kanji_number_hits(text)
     if kanji_hits:
         hits = _dedupe(hits + kanji_hits)
-    if "〒" in text:
+    if "〒" in text or "郵便番号" in text:
         # 区切りや「〒」の後に空白を入れた郵便番号も Rust 版の式に無いので、両方の経路の後で足す
         postal_hits = _postal_spaced_hits(text)
         if postal_hits:

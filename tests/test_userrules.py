@@ -50,6 +50,7 @@ def test_allow_list_normalizes_and_matches_whole_value():
     assert m.is_allowed("email", "info@example.jp")
     # 氏名に付いた敬称は外して比べる
     assert m.is_allowed("name", "山田太郎様")
+    assert m.is_allowed("name", "山田太郎さま")
     # 部分一致はしない（外しすぎない）
     assert not m.is_allowed("phone", "03-1234-56789")
     assert not m.is_allowed("name", "山田太郎二")

@@ -298,7 +298,7 @@ class Blob:
 PERSON_CUE_NOTE = "（同じファイルに氏名などの人の手がかりあり）"
 TITLE_CUE_NOTE = "（ファイル名・本文の先頭に「{}」の書類の題があり、人の手がかりとみなした）"
 RANK_CONF = {c.rank: c for c in Confidence}
-_RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|君|くん|ちゃん)$")
+_RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|さま|君|くん|ちゃん)$")
 
 
 def _distinct_type(hit) -> str:

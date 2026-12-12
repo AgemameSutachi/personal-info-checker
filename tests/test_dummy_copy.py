@@ -373,6 +373,22 @@ def test_sweep_respects_digit_and_kanji_boundaries(tmp_path):
     assert "田中一郎の件" in text and "人名A の件" not in text and "と人名Aの件" in text
 
 
+def test_sweep_kana_name_respects_kana_boundaries(tmp_path):
+    """かなだけの氏名は、前後が同じ種類のかなの所（普通の語の中）に当てない。後ろの敬称の語には当てる。"""
+    p = tmp_path / "k.txt"
+    p.write_text(
+        "宛先 さとう 様\nおさとうとしおを入れる。さとうきびの畑。さとうさんへ。「さとう」\n"
+        "さとうの件。さとうは欠席。さとうさまへ。さとうせんせい。\n"
+        "サトウ 様\nサトウキビ。サトウさん。サトウの件。\n",
+        encoding="utf-8",
+    )
+    r = _run([p], types=["name"])["results"][0]
+    text = Path(r["output"]).read_text(encoding="utf-8")
+    assert "おさとうとしお" in text and "さとうきび" in text and "サトウキビ" in text
+    assert "さとう" not in text.replace("おさとうとしお", "").replace("さとうきび", "")
+    assert "サトウ" not in text.replace("サトウキビ", "")
+
+
 def test_parent_removes_temporary_files_when_the_task_is_stopped(tmp_path):
     """子のプロセスが途中で止められても（時間切れ）、親が一時のファイルを消す。"""
     src = _txt(tmp_path)

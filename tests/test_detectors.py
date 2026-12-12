@@ -594,6 +594,49 @@ def test_kana_name_honorific_not_found(text):
 @pytest.mark.parametrize(
     "text, value, conf",
     [
+        ("やまだ たろう様", "やまだ たろう様", "MEDIUM"),
+        ("やまだ　はなこ殿", "やまだ はなこ殿", "MEDIUM"),  # 全角の空白は normalize で半角になる
+        ("さとう・じろう様", "さとう・じろう様", "MEDIUM"),  # 中黒の区切り
+        ("おおたに しょうへい殿", "おおたに しょうへい殿", "MEDIUM"),  # 長い読みを先に試す
+        ("たなか様へ", "たなか様", "LOW"),  # 姓だけ
+        ("さとう 様", "さとう 様", "LOW"),
+    ],
+)
+def test_hiragana_name_honorific(text, value, conf):
+    """ひらがなで書いた宛名（よくある姓の読み＋名＋様・殿）を氏名として拾う。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name) for h in hits] == [(value, conf)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+def test_hiragana_name_honorific_mixed_with_others():
+    """ひらがな・カタカナ・漢字の宛名が並んでも1件ずつ拾う。"""
+    names = [h.value for h in detect(normalize("やまだ たろう様、ヤマダ タロウ様、山田様")) if h.pii_type == "name"]
+    assert names == ["やまだ たろう様", "ヤマダ タロウ様", "山田様"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "こちらはやまだ様",  # 前がひらがな（文の途中の語の切れ端と見分けられない）
+        "おのおの様",  # 各々様
+        "ばば様",  # 祖母
+        "やまだたろう様",  # 区切りの無い名は、下の普通の語と見分けられないので採らない
+        "かわいいおひめ様・もりのかみ様・こうのとり様・あらいぐま様",
+        "おかげ様で・おつかれ様です・ごちそう様・あなた様・どちら様",
+        "やまだ様方",
+        "もり殿堂入り",
+        "たなかさん",  # 宛名は様・殿だけ
+    ],
+)
+def test_hiragana_name_honorific_not_found(text):
+    assert "name" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "text, value, conf",
+    [
         ("氏名: Taro Yamada", "Taro Yamada", "MEDIUM"),
         ("氏名：YAMADA Taro", "YAMADA Taro", "MEDIUM"),  # 姓を全部大文字で先に書く形
         ("氏名 Kenji Miyazawa", "Kenji Miyazawa", "MEDIUM"),  # 日本語の見出し語なら姓の一覧に無い姓も拾う

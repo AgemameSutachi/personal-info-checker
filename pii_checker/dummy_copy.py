@@ -418,6 +418,8 @@ _NAME_FOLLOWERS = (
     # 「方」「家」は「高橋誠方式」「山田太郎家具」のように語の頭にもなるので、後ろが漢字でないときだけ
     f"方(?![{_KANJI}])|家(?![{_KANJI}])"
 )
+# ひらがなだけの氏名の直後にひらがなが続いても当ててよい語（助詞・ひらがなで書いた敬称）
+_HIRA_NAME_FOLLOWERS = "さま|せんせい|から|より|まで|の|は|が|を|に|へ|と|も|や|で"
 
 
 def sweep_pattern_of(pii_type: str, value: str) -> str | None:
@@ -435,6 +437,12 @@ def sweep_pattern_of(pii_type: str, value: str) -> str | None:
         return None
     if pii_type == "name":
         body = r"\s?".join(re.escape(c) for c in compact)
+        # ひらがな・カタカナだけの名前は、前後が同じ種類のかなの所に当てない（「さとう」を「おさとう」「さとうきび」に、
+        # 「サトウ」を「サトウキビ」に当てない）。後ろの敬称の語（「さとうさん」）と、ひらがなの名前の後ろの助詞・ひらがなの
+        # 敬称（「さとうの件」「さとうさまへ」）は当てる（漏らすより置き換えすぎのほうが安全。「さとうを入れる」も当たる）
+        for kana, more in (("ぁ-ゖー", f"|{_HIRA_NAME_FOLLOWERS}"), ("ァ-ヺー", "")):
+            if re.fullmatch(rf"[{kana}・]+", compact):
+                return rf"(?<![{kana}]){body}(?:(?=\s?(?:{_NAME_FOLLOWERS}{more}))|(?![{kana}{_KANJI}]))"
         return rf"{body}(?:(?=\s?副?(?:{_NAME_FOLLOWERS}))|(?![{_KANJI}]))"
     body = re.escape(norm)
     if norm[0].isascii() and norm[0].isalnum():

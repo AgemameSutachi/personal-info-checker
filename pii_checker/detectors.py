@@ -500,6 +500,47 @@ def _kana_name_hits(text: str) -> list[Hit]:
     return hits
 
 
+def _to_hiragana(s: str) -> str:
+    """カタカナ（ァ〜ヶ）をひらがなに直す。長音・それ以外の字はそのまま。"""
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
+
+
+# ひらがなで書いた宛名（「やまだ たろう様」「やまだたろう様」）。姓は SURNAMES_KANA をひらがなに直したもの。
+# 形と決まりはカタカナの宛名と同じ。ただし名は空白・中黒で区切ったときだけ採る（区切りの無い「やまだたろう様」は、
+# 「かわいいおひめ様」「もりのかみ様」のような普通の語と見分けられない）。前がひらがなのもの（「こちらはやまだ様」の「は」）も、
+# 文の途中の語の切れ端と見分けられないので拾わない（「おかだ」の中の「かだ」も同じ理由で外れる）
+RE_NAME_HIRA_HONORIFIC = re.compile(
+    r"(?<![ぁ-ゖー])(?:"
+    + "|".join(sorted({_to_hiragana(s) for s in SURNAMES_KANA.split("|")}, key=len, reverse=True))
+    + r")(?:([ 　・])((?![ぁぃぅぇぉっゃゅょゎゕゖん])[ぁ-ゔ][ぁ-ゖ]{0,7}))?[ 　]?(?:様(?![方式子相態])|殿(?![堂下方]))"
+)
+NAME_HIRA_RULE = "ひらがなのよくある姓（＋名）＋様・殿"
+_RE_HIRA_BEFORE_HONORIFIC = re.compile(r"[ぁ-ゖー][ 　]?[様殿]")
+# 姓の読みと同じで宛名でない語（「ばば様」＝祖母）。敬称の前の空白は詰めて比べる
+_HIRA_NAME_STOP = frozenset({"ばば"})
+
+
+def _hira_name_hits(text: str) -> list[Hit]:
+    """ひらがなの姓で始まる宛名＋様・殿を拾う（_kana_name_hits のひらがな版）。
+
+    姓と名を空白・中黒で分けたものは 中、姓だけ（「たなか様」）は 低。
+    """
+    hits: list[Hit] = []
+    last = 0
+    for t in _RE_HIRA_BEFORE_HONORIFIC.finditer(text):
+        i = t.end() - 1
+        for m in RE_NAME_HIRA_HONORIFIC.finditer(text, max(last, i - _NAME_KANA_WINDOW), i + 2):
+            if m.end() != i + 1:
+                continue
+            if m.group(0)[:-1].rstrip(" 　") in _HIRA_NAME_STOP:
+                break
+            conf = Confidence.MEDIUM if m.group(1) and m.group(2) else Confidence.LOW
+            hits.append(Hit("name", conf, m.group(0), m.start(), m.end(), NAME_HIRA_RULE))
+            last = m.end()
+            break
+    return hits
+
+
 # 敬称の前に空白を1つ置いた宛名（「山田太郎 様」「田中部長　殿」）。RE_NAME_HONORIFIC・RE_NAME_HONORIFIC_ANY（Rust 版も同じ式）は
 # 敬称の直前の空白を越えないので、空白の後ろの敬称を手がかりに、空白を詰めた手前の窓で同じ判定をして足す。
 # 「様式」「様子」「様態」「様々」「殿堂」「殿下」は敬称でない。「様方」は空白の無い形と同じく、よくある姓の経路だけで拾う
@@ -2105,7 +2146,7 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
             hits = _dedupe(hits + split_hits)
     if "様" in text or "殿" in text:
         # カタカナの宛名は Rust 版の式に無いので、両方の経路の後で足す（空白つきの住所が氏名との重なりを見るので先に）
-        kana_hits = _kana_name_hits(text) + _spaced_honorific_hits(text)
+        kana_hits = _kana_name_hits(text) + _hira_name_hits(text) + _spaced_honorific_hits(text)
         if kana_hits:
             hits = _dedupe(hits + kana_hits)
     # ローマ字の氏名も Rust 版の式に無いので、両方の経路の後で足す

@@ -673,6 +673,54 @@ def _honorific_alias_hits(text: str, pattern: re.Pattern, any_stop: re.Pattern |
     return hits
 
 
+# 敬称の前の空白が2つ以上か、タブのもの（「山田太郎  様」「山田太郎　　殿」「山田太郎\t様」「ヤマダ タロウ  さま」「山田  先生」）。
+# 上の空白つきの判定はどれも空白1つまでなので、空白の並びを1つに詰めた窓で同じ判定（様・殿・さま・先生）にかけ、
+# 当たりを元の位置へ戻して足す。値は空白の並びを含む元の並び。空白が11個以上のものは、表を空白でそろえた別の欄とみなして拾わない。
+# 空白の並びから探すと字下げの多いコードで遅い（1.2GB で 53 秒）ので、敬称の直前の空白1つを探してから手前へさかのぼる。
+# 呼ぶのは本文に敬称の語があるときだけ（_detect_plain）
+_RE_SPACE_THEN_HONORIFIC = re.compile(r"[ 　\t](?=様|殿|さま|先生)")
+_HONORIFIC_SPACES = " 　\t"
+_MULTI_SPACE_MAX = 10
+
+
+def _multi_space_honorific_hits(text: str) -> list[Hit]:
+    """敬称の前の空白が重なる宛名を、空白1つの形と同じ規則名・確度で拾う。"""
+    hits: list[Hit] = []
+    for t in _RE_SPACE_THEN_HONORIFIC.finditer(text):
+        e = t.end()  # 敬称の始まり（空白の並びの終わり）
+        sp = t.start()
+        while sp > 0 and e - sp <= _MULTI_SPACE_MAX and text[sp - 1] in _HONORIFIC_SPACES:
+            sp -= 1
+        n = e - sp
+        if sp == 0 or text[sp - 1].isspace() or n > _MULTI_SPACE_MAX:
+            continue  # 手前が文の頭・改行（宛名が無い）か、空白が長すぎる
+        if n == 1 and text[sp] != "\t":
+            continue  # 空白1つの形は既存の判定が拾う
+        lo = max(0, sp - _SAMA_WINDOW)
+        win = text[lo:sp] + " " + text[e : e + 5]  # 敬称の後ろは「先生」＋「年月日」の除外が見える長さまで
+        ws = sp - lo  # 窓の中の空白の位置
+        word_len = 2 if text.startswith(("さま", "先生"), e) else 1
+        end = ws + 1 + word_len  # 窓の中の敬称の終わり
+        found: list[Hit] = []
+        if word_len == 1:
+            for m in iter_name_honorific(win):
+                conf = Confidence.MEDIUM if len(m.group(0)) >= 4 else Confidence.LOW
+                found.append(Hit("name", conf, m.group(0), m.start(), m.end(), "よくある姓＋敬称"))
+            found += _kana_name_hits(win) + _hira_name_hits(win) + _spaced_honorific_hits(win)
+        elif text.startswith("さま", e):
+            found += _sama_hits(win)
+        else:
+            found += _sensei_hits(win)
+        for h in found:
+            if h.end != end or h.start >= ws:
+                continue
+            if h.start == 0 and lo > 0:
+                continue  # 窓の頭から始まるものは、手前の字を確かめられない
+            s = lo + h.start
+            hits.append(Hit("name", h.confidence, text[s : e + word_len], s, e + word_len, h.rule))
+    return hits
+
+
 NAME_LABEL_EN_RULE = "英語の氏名の見出し語＋よくある姓の名前"
 # 「My name: 山田太郎」「the name: …」のように、空白を挟んで前に置いても別の物の名前にならない語（小文字で比べる）
 EN_NAME_LABEL_OK_BEFORE = frozenset(
@@ -2362,6 +2410,11 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         sensei_hits = _sensei_hits(text)
         if sensei_hits:
             hits = _dedupe(hits + sensei_hits)
+    if "様" in text or "殿" in text or "さま" in text or "先生" in text:
+        # 敬称の前の空白が重なる宛名も Rust 版の式に無いので、両方の経路の後で足す
+        multi_hits = _multi_space_honorific_hits(text)
+        if multi_hits:
+            hits = _dedupe(hits + multi_hits)
     # ローマ字の氏名と、見出し語に括弧の注記が付く氏名も Rust 版の式に無いので、両方の経路の後で足す
     label_hits = _romaji_label_hits(text) + _label_note_hits(text)
     if label_hits:
@@ -2495,6 +2548,7 @@ _HONORIFIC_NOT_NAME_END = "店者社先"
 _HONORIFIC_LONG_WORDS = ("交差歩様",)  # 馬の歩き方（競馬の調教の寸評）
 # 「よくある姓＋敬称」の値の末尾の敬称（RE_NAME_HONORIFIC の終わりと同じ並び）
 _RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|さま|先生|君|くん|ちゃん)\Z")
+_RE_SPACE_RUN = re.compile(r"[ 　\t]+")  # 宛名の値の中の空白・タブ（除外の語と比べる前に詰める）
 # 手がかり語の無い番号の形（数字ばかりの並びの中にあれば、数値のデータとみなして捨てる）
 _BARE_NUMBER_RULES = frozenset(
     {
@@ -3570,12 +3624,13 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
         elif h.rule == "よくある姓＋敬称":
             # 「関係者様」は姓の「関」で始まるだけの語。敬称の前がまるごと除外の語なら名前ではない
             # （「田中部長殿」のように姓が前に付いたものは人なので残す）。空白は姓の直後に入りうる（「関 係者様」）ので詰めて比べる
-            if HONORIFIC_STOP.fullmatch(_RE_HONORIFIC_TAIL.sub("", h.value).replace(" ", "").replace("　", "")):
+            # （敬称の前のタブ「関係者\t様」も同じく詰める）
+            if HONORIFIC_STOP.fullmatch(_RE_SPACE_RUN.sub("", _RE_HONORIFIC_TAIL.sub("", h.value))):
                 continue
         elif h.rule == "漢字の名前＋様・殿":
             nxt = text[h.end : h.end + 1]
-            # 敬称の前の空白（「神 様」）は詰め、ひらがなの「さま」と末尾の「先生」は「様」に直して比べる
-            v = h.value.replace(" ", "").replace("　", "").replace("さま", "様")
+            # 敬称の前の空白・タブ（「神 様」「連絡先\t様」）は詰め、ひらがなの「さま」と末尾の「先生」は「様」に直して比べる
+            v = _RE_SPACE_RUN.sub("", h.value).replace("さま", "様")
             if v.endswith("先生"):
                 v = v[:-2] + "様"
             if (

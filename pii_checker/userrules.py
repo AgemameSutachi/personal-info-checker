@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .detectors import _INVISIBLE_CHARS, RE_EMAIL_AT_WORD, email_at_word_plain
+from .detectors import _INVISIBLE_CHARS, RE_EMAIL_AT_WORD, RE_EMAIL_KUTEN, email_at_word_plain
 from .models import Confidence
 
 try:  # Python 3.11 以降の正規表現の構文解析（形を調べるだけに使う）
@@ -110,6 +110,8 @@ def normalize_allow(value: str) -> str:
     bare = _RE_INVISIBLE_ONLY.sub("", v).strip()  # 検出の値は見えない字を含むことがある
     if RE_EMAIL_AT_WORD.fullmatch(bare):
         v = email_at_word_plain(bare)
+    elif "。" in bare and RE_EMAIL_KUTEN.fullmatch(bare):
+        v = bare.replace("。", ".")  # 「taro@example。co。jp」は「taro@example.co.jp」と同じ値
     return _RE_ALLOW_STRIP.sub("", v).lower()
 
 

@@ -429,7 +429,7 @@ def sweep_pattern_of(pii_type: str, value: str) -> str | None:
       （「氏」「部長」「宛」など）だけ当て、それ以外は当てない（「田中一」が「田中一郎」の頭に当たらないように）。
       直前は問わない（「担当山田太郎」も当てる。漏らすより置き換えすぎのほうが安全）
     - 頭・末尾が英数字の値は、前後が英数字なら当てない（口座番号「1234567」が金額「81234567」の中に当たらないように）。
-      メールアドレスは前の「.」「+」「_」「-」も続きとみなす
+      メールアドレスは前の「.」「+」「_」「-」も続きとみなし、ドメインの「.」と「。」を同じに当てる
     """
     norm = detectors.normalize(value).strip()
     compact = re.sub(r"\s+", "", norm)
@@ -445,6 +445,11 @@ def sweep_pattern_of(pii_type: str, value: str) -> str | None:
                 return rf"(?<![{kana}]){body}(?:(?=\s?(?:{_NAME_FOLLOWERS}{more}))|(?![{kana}{_KANJI}]))"
         return rf"{body}(?:(?=\s?副?(?:{_NAME_FOLLOWERS}))|(?![{_KANJI}]))"
     body = re.escape(norm)
+    if "@" in norm:
+        # メールのドメインの「.」と句点「。」は同じに当てる（「taro@example。co。jp」を先に覚えても、mailto などの
+        # 「taro@example.co.jp」を置き換える。許可リスト・異なる値の数えでも同じ値に寄せている）
+        local, _, domain = norm.rpartition("@")
+        body = re.escape(local) + "@" + "[.。]".join(re.escape(p) for p in re.split("[.。]", domain))
     if norm[0].isascii() and norm[0].isalnum():
         body = (r"(?<![0-9A-Za-z._+\-])" if "@" in norm else r"(?<![0-9A-Za-z])") + body
     if norm[-1].isascii() and norm[-1].isalnum():

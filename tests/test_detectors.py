@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pii_checker.detectors import (  # noqa: E402
+    EMAIL_KUTEN_RULE,
     detect,
     header_category,
     luhn_is_valid,
@@ -481,6 +482,128 @@ def test_email_at_word_role_and_mask():
 )
 def test_email_at_word_not_found(text):
     assert "email" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        ("連絡先: taro@example。co。jp", "taro@example。co。jp"),
+        ("taro@example.co。jp", "taro@example.co。jp"),  # RE_EMAIL の「taro@example.co」で切らない
+        ("taro@example。co.jp", "taro@example。co.jp"),
+        ("taro@example｡co｡jp", "taro@example。co。jp"),  # 半角の「｡」は NFKC で「。」
+        ("ｔａｒｏ＠ｅｘａｍｐｌｅ。ｃｏ。ｊｐ", "taro@example。co。jp"),
+        ("メール：taro.yamada@mail。example。co。jp までお願いします。", "taro.yamada@mail。example。co。jp"),
+        ("taro@example。co。jp。", "taro@example。co。jp"),  # 文の終わりの句点は値に入れない
+        ("TARO@EXAMPLE。CO。JP", "TARO@EXAMPLE。CO。JP"),
+        # 後ろの文の頭の語は外し、手前で切り直す
+        ("taro@example。co。jp。Thanks", "taro@example。co。jp"),
+        ("taro@example。co。jp。thanks", "taro@example。co。jp"),
+        ("taro@example。co。jp。FAX:03-1234-5678", "taro@example。co。jp"),
+        ("taro@example。co。jp。info", "taro@example。co。jp"),
+        ("taro@example。com。OK", "taro@example。com"),
+        # 2段目が com・org などで後ろが国の2文字なら続き
+        ("宛先 me@example。com。au まで", "me@example。com。au"),
+        ("me@example。org。uk", "me@example。org。uk"),
+        # 途中のラベルが実在の最上位の語（softbank・google・osaka）でも、そこで切らない
+        ("taro@i。softbank。jp", "taro@i。softbank。jp"),
+        ("taro@mail。google。com", "taro@mail。google。com"),
+        ("taro@pref。osaka。jp。よろしく", "taro@pref。osaka。jp"),
+    ],
+)
+def test_email_kuten_found(text, value):
+    """ドメインの「.」を句点で打ったアドレスを、書いたままの値で1件拾う。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "email"]
+    assert [h.value for h in hits] == [value]
+    assert t[hits[0].start : hits[0].end] == value
+    assert hits[0].confidence.name == "MEDIUM"
+    assert hits[0].rule == EMAIL_KUTEN_RULE
+
+
+def test_email_kuten_role_and_values():
+    """役割のアドレスは 低。伏せ字はドメインを残し、許可リスト・異なる値の数えでは「.」の形と同じ値。"""
+    hits = [h for h in detect(normalize("info@example。co。jp")) if h.pii_type == "email"]
+    assert [h.confidence.name for h in hits] == ["LOW"]
+    assert mask_value("email", "taro@example。co。jp") == "t***@example。co。jp"
+    from pii_checker.userrules import normalize_allow
+
+    for v in ("taro@example。co。jp", "taro@example.co。jp", "TARO@EXAMPLE｡CO｡JP"):
+        assert normalize_allow(v) == normalize_allow("taro@example.co.jp"), v
+    # 句点の無い値・メールでない値は変えない
+    assert normalize_allow("見出し。本文") == "見出し。本文"
+    # 列見出しが「メールアドレス」の列の値とは1件にまとめる
+    hits = [h for h in detect(normalize("taro@example。co。jp"), "メールアドレス") if h.pii_type == "email"]
+    assert len(hits) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "me@home。Today we go",  # 句点の後ろは次の文の頭
+        "連絡はtaro@exampleまで。jp",
+        "follow @user。com",  # ローカル部が無い
+        "a@b。c",  # TLD が1字
+        "taro@example。baz",  # 実在しない TLD
+        "taro@例え。jp",
+    ],
+)
+def test_email_kuten_not_found(text):
+    assert "email" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "taro@example.co.jp。よろしく",
+        "taro@example.co.jp。TEL:03-1234-5678",
+        "taro@example.co.jp。info",
+        "taro@example.co.jp。com",
+        "taro@example.co.jp。INFO",
+        "taro@example.co.jp。in the office",
+    ],
+)
+def test_email_kuten_plain_email_before_sentence_end(text):
+    """「.」で打ったアドレスの後ろの文の句点と語は、今までどおり値に入れない。"""
+    hits = [h for h in detect(normalize(text)) if h.pii_type == "email"]
+    assert [(h.value, h.rule) for h in hits] == [("taro@example.co.jp", "メールアドレスの形")]
+
+
+@pytest.mark.parametrize(
+    "text, values",
+    [
+        ("taro@gmail。com。hanako@gmail。com", ["taro@gmail。com", "hanako@gmail。com"]),
+        ("宛先: taro@example。co。jp。hanako@example。co。jp", ["taro@example。co。jp", "hanako@example。co。jp"]),
+        ("taro@gmail.com。hanako@gmail。com", ["taro@gmail.com", "hanako@gmail。com"]),
+    ],
+)
+def test_email_kuten_next_address_right_after(text, values):
+    """句点のすぐ後ろに続けて書いた次のアドレスも拾う。"""
+    t = normalize(text)
+    hits = sorted((h for h in detect(t) if h.pii_type == "email"), key=lambda h: h.start)
+    assert [h.value for h in hits] == values
+    assert all(t[h.start : h.end] == h.value for h in hits)
+
+
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        ("taro@example。com。in the office", "taro@example。com"),
+        ("taro@example。org。no reply", "taro@example。org"),
+    ],
+)
+def test_email_kuten_english_word_after(text, value):
+    """句点の後ろの英文の2字の語（in・no）は、国の2文字と同じ綴りでも値に入れない。"""
+    hits = [h for h in detect(normalize(text)) if h.pii_type == "email"]
+    assert [h.value for h in hits] == [value]
+
+
+def test_email_kuten_many_labels_fast():
+    """「a@bb。bb。…」のようにラベルの長い並びでも、切り詰めが2乗の時間にならない。"""
+    import time
+
+    t0 = time.perf_counter()
+    detect(normalize("a@" + "bb。" * 10000 + "Zz"))
+    assert time.perf_counter() - t0 < 2.0
 
 
 @pytest.mark.parametrize(

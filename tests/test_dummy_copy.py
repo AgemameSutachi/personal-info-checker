@@ -106,6 +106,14 @@ def test_label_maker_keeps_hiragana_sama():
     assert m.originals["人名A"] == ("name", "山田太郎")
 
 
+def test_label_maker_keeps_sensei():
+    """敬称「先生」も残し、「様」の形と同じ人として数える。"""
+    m = DummyMaker("label")
+    assert m.make("name", "山田太郎先生") == "人名A先生"
+    assert m.make("name", "山田太郎 様") == "人名A 様"
+    assert m.originals["人名A"] == ("name", "山田太郎")
+
+
 def test_output_name(tmp_path):
     src = tmp_path / "顧客一覧.xlsx"
     assert dc.output_name(str(src)) == str(tmp_path / "顧客一覧（ダミー化）.xlsx")

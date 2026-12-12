@@ -63,7 +63,7 @@ DEFAULT_CONFIDENCE = Confidence.MEDIUM
 _RE_ALLOW_STRIP = re.compile(r"[\s\-‐‑‒–—―ー−()" + _INVISIBLE_CHARS + "]")
 _RE_INVISIBLE_ONLY = re.compile("[" + _INVISIBLE_CHARS + "]")
 # 氏名の検出値に付く敬称（「山田太郎様」を許可リストの「山田太郎」と同じに扱う）
-_RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|さま|君|くん|ちゃん)$")
+_RE_HONORIFIC_TAIL = re.compile(r"(様|殿|さん|さま|先生|君|くん|ちゃん)$")
 
 # 速さを確かめるときの、繰り返しの文字列の長さ（短いものから順に当て、遅くなった時点で断る）
 _SPEED_LENGTHS = (8, 12, 16, 20, 24, 32, 64, 256, WINDOW)

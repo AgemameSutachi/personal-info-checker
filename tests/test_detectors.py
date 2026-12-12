@@ -777,6 +777,37 @@ def test_hiragana_name_honorific(text, value, conf):
     assert t[hits[0].start : hits[0].end] == value
 
 
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    "text, value, conf",
+    [
+        ("担当のやまだ様", "やまだ様", "LOW"),  # 「の」の前が漢字なら「の」で語が切れている
+        ("担当のやまだ たろう様", "やまだ たろう様", "MEDIUM"),
+        ("営業部のさとう たろう殿", "さとう たろう殿", "MEDIUM"),
+        ("ヤマダ商店のたなか さま", "たなか さま", "LOW"),
+        ("サポートセンターのやまだ様", "やまだ様", "LOW"),  # 「の」の前がカタカナの長音
+        ("NTTのやまだ たろう様", "やまだ たろう様", "MEDIUM"),  # 「の」の前が英字
+        ("(営業部)のやまだ様", "やまだ様", "LOW"),  # 「の」の前が閉じかっこ
+        ("【総務】のさとう様", "さとう様", "LOW"),
+    ],
+)
+def test_hiragana_name_honorific_after_no(monkeypatch, text, value, conf, use_rust):
+    """前が「の」でも、その前が漢字・カタカナ・英数字・閉じかっこならひらがなの宛名を拾う（規則名・確度は前が「の」でない形と同じ）。"""
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name, h.rule) for h in hits] == [
+        (value, conf, "ひらがなのよくある姓（＋名）＋様・殿")
+    ]
+    assert t[hits[0].start : hits[0].end] == value
+
+
 def test_hiragana_name_honorific_mixed_with_others():
     """ひらがな・カタカナ・漢字の宛名が並んでも1件ずつ拾う。"""
     names = [h.value for h in detect(normalize("やまだ たろう様、ヤマダ タロウ様、山田様")) if h.pii_type == "name"]
@@ -787,6 +818,10 @@ def test_hiragana_name_honorific_mixed_with_others():
     "text",
     [
         "こちらはやまだ様",  # 前がひらがな（文の途中の語の切れ端と見分けられない）
+        "おとなりのやまだ様",  # 「の」の前もひらがな
+        "すごーのもり様",  # 長音の前がひらがな
+        "家のばば様",  # 前が「漢字＋の」でも、除外の語は拾わない
+        "担当のやまだ様方",
         "おのおの様",  # 各々様
         "ばば様",  # 祖母
         "やまだたろう様",  # 区切りの無い名は、下の普通の語と見分けられないので採らない

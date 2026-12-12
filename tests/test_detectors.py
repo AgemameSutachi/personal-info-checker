@@ -160,6 +160,24 @@ def test_near_hash_still_found(text, expected):
         ("組織の人材多様化", "name"),
         ("御馳走さまでした", "name"),
         ("昨日は御馳走様", "name"),
+        # 組織・役の語＋敬称（名前の終わりにならない字・「所」「室」「会」「部」は語で）
+        ("取締役会 殿", "name"),
+        ("理事会様", "name"),
+        ("組合員様", "name"),
+        ("従業員さま", "name"),
+        ("総務課様", "name"),
+        ("事務局様", "name"),
+        ("税務署様", "name"),
+        ("小学校様", "name"),
+        ("取締役殿", "name"),
+        ("市役所様", "name"),
+        ("事務所殿", "name"),
+        ("会議室  様", "name"),
+        ("研究室さま", "name"),
+        ("日立製作所様", "name"),
+        ("事業所様", "name"),
+        ("総務部様", "name"),
+        ("委員会殿", "name"),
     ],
 )
 def test_shape_only_false_positive(text, pii_type):
@@ -192,6 +210,16 @@ def test_shape_only_false_positive(text, pii_type):
         ("東海林様化粧品サンプル送付", "name"),
         ("2限 宇喜多先生化学", "name"),
         ("宇喜多さま化粧品", "name"),
+        # 「所」「室」「会」「部」で終わる姓・名（組織の語の除外は語で見るので落とさない）
+        ("営業部小室様", "name"),
+        ("経理課別所様", "name"),
+        ("総務氷室殿", "name"),
+        ("担当田所様", "name"),
+        ("宇喜多千会様", "name"),
+        ("東海林理会さま", "name"),
+        ("宇喜多阿部様", "name"),
+        # よくある姓＋役職
+        ("鈴木会長様", "name"),
     ],
 )
 def test_shape_filter_keeps_real_ones(text, expected):

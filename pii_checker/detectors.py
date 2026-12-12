@@ -190,6 +190,22 @@ RE_POSTAL_LABEL = re.compile(rf"郵便番号[\s:：]{{0,3}}([0-9]{{3}}{H}?[0-9]{
 RE_POSTAL_BEFORE_PREF = re.compile(
     rf"(?<![0-9{H[1:-1]}])[0-9]{{3}}{H}[0-9]{{4}}(?![0-9{H[1:-1]}])(?=\s{{0,3}}(?:{PREFECTURES}))"
 )
+# 漢数字で1字ずつ書いた電話番号・郵便番号（縦書きの文書・挨拶状の「〇三ー一二三四ー五六七八」「〒一〇〇-〇〇〇一」）。
+# 電話は頭が「〇」のものだけ（「一二三四ー五六七八」は日付・数の並びと見分けられない）。Rust 版には無く、
+# _detect_plain で両方の経路の後に足す。「〇〇〇ー〇〇〇〇」の類の書式の見本は _kanji_number_hits で外す
+_KANJI_DIGITS = "〇一二三四五六七八九"
+_KANJI_TO_DIGIT = str.maketrans(_KANJI_DIGITS, "0123456789")
+_KD = f"[{_KANJI_DIGITS}]"
+_NOT_KD_AROUND = f"[{_KANJI_DIGITS}{H[1:-1]}]"
+RE_KANJI_PHONE = re.compile(
+    # 前の字が漢数字・ハイフンでないことは、後読みを式に入れると遅くなるので _kanji_number_hits で見る。
+    # 形は「〇三ー一二三四ー五六七八」「(〇三)一二三四ー五六七八」「〇三(一二三四)五六七八」「〇三一二三四五六七八」
+    rf"(?:〇{_KD}{{1,4}}{H}{_KD}{{1,4}}{H}|\(〇{_KD}{{0,4}}\)\s?{_KD}{{1,4}}{H}|〇{_KD}{{1,4}}\({_KD}{{1,4}}\)|〇{_KD}{{5,6}})"
+    rf"{_KD}{{4}}(?!{_NOT_KD_AROUND})"
+)
+RE_KANJI_POSTAL_MARK = re.compile(rf"〒\s?({_KD}{{3}}{H}?{_KD}{{4}})(?!{_NOT_KD_AROUND})")
+RE_KANJI_POSTAL_ONLY = re.compile(rf"〒?\s?{_KD}{{3}}{H}?{_KD}{{4}}")  # 列の値が郵便番号だけ（fullmatch で使う）
+RE_KANJI_POSTAL_LABEL = re.compile(rf"郵便番号[\s:：]{{0,3}}({_KD}{{3}}{H}?{_KD}{{4}})(?!{_NOT_KD_AROUND})")
 NUM = r"(?:[0-9]+|[一二三四五六七八九十〇]+)"
 # 郡部の「大字軽井沢9999」「字西原123」は番地に丁目・番・号を付けずに数だけで書くので、字の後の数も番地とみなす。
 # 字の名は漢字・カタカナだけ（ひらがなを許すと本文の「小字の1件」を番地と読む）
@@ -1335,6 +1351,11 @@ def _header_value_hit(category: str, value: str) -> Hit | None:
         return None  # コードを表として読んだときの識別子・文の断片は、住所・名前ではない
     conf = Confidence.MEDIUM
     digits = _RE_NON_DIGIT.sub("", v)
+    # 電話・郵便番号の列で算用数字の桁が足りないときは、漢数字で1字ずつ書いた番号（「〇三ー一二三四ー五六七八」）とみて
+    # 漢数字も桁に数える。算用数字の番号があるとき（「山田一郎 090-1234-5678」「100-0001 三丁目」）は名前・地名の漢数字を混ぜない
+    kanji_digits = category in ("phone", "postal_code") and len(digits) < 5 and any(c in _KANJI_DIGITS for c in v)
+    if kanji_digits:
+        digits = _RE_NON_DIGIT.sub("", v.translate(_KANJI_TO_DIGIT))
     if category == "name":
         # 数字だけ・記号だけの値は名前ではない
         if not _RE_WORD_CHAR.search(v):
@@ -1374,6 +1395,13 @@ def _header_value_hit(category: str, value: str) -> Hit | None:
             return None
         if category == "postal_code" and len(digits) not in (6, 7):
             return None  # 6桁は数値として先頭の0が落ちたもの
+        if kanji_digits:
+            # 漢数字の値は本文の経路（_kanji_number_hits）と同じ線で見る: 〇を伏せ字にした記入例（「〇〇〇-〇〇〇〇-〇〇〇〇」
+            # 「〇三ー〇〇〇〇ー〇〇〇〇」「〒〇〇〇-〇〇〇〇」）と、電話の列の頭が「〇」でない漢数字（「二〇二四年一二月」）は外す
+            if set(digits) <= {"0"} or (category == "phone" and (digits[0] != "0" or digits.endswith("0000"))):
+                return None
+            if category == "postal_code" and digits.startswith("000"):
+                return None
         if category == "credit_card" and luhn_is_valid(digits):
             conf = Confidence.HIGH
         if category == "bank_account":
@@ -1418,7 +1446,9 @@ def _header_value_hit(category: str, value: str) -> Hit | None:
     elif category == "sensitive":
         conf = Confidence.MEDIUM
     elif category == "address":
-        if not _RE_WORD_CHAR.search(v):
+        # 漢数字の郵便番号だけのセル（「〒一〇〇ー〇〇〇一」）は、算用数字の「〒100-0001」と同じく住所の値にしない
+        # （郵便番号として別に拾うので、同じ値を二重に数えない）
+        if not _RE_WORD_CHAR.search(v) or RE_KANJI_POSTAL_ONLY.fullmatch(v):
             return None
     return Hit(category, conf, v, 0, len(v), f"列見出しが「{PII_TYPES[category]}」の列の値")
 
@@ -2009,6 +2039,47 @@ def _format_window_hits(text: str, header: str | None) -> list[Hit]:
     return found
 
 
+def _kanji_number_hits(text: str) -> list[Hit]:
+    """漢数字で1字ずつ書いた電話番号（電話の語が近くにあるもの）と郵便番号（〒・郵便番号の語の後）を拾う。
+
+    桁の数と頭の番号は半角の数字の電話と同じに見る（固定は10桁・携帯は 050/070/080/090 の11桁・2桁目が 0 でない・
+    フリーダイヤルの類は外す）。末尾の4桁が「〇〇〇〇」のもの・郵便番号の頭3桁が「〇〇〇」のものは書式の見本として外す。
+    """
+    hits = []
+    if "〇" in text:
+        for m in RE_KANJI_PHONE.finditer(text):
+            if m.start() and (text[m.start() - 1] in _KANJI_DIGITS or re.match(H, text[m.start() - 1])):
+                continue  # 長い漢数字の並びの途中
+            digits = re.sub(r"[^0-9]", "", m.group(0).translate(_KANJI_TO_DIGIT))
+            mobile = len(digits) == 11 and digits[:3] in ("050", "070", "080", "090")
+            if not (len(digits) == 10 or mobile) or digits[1] == "0" or digits[-4:] == "0000":
+                continue
+            if digits.startswith(NON_PERSONAL_PHONE_PREFIXES) or not _context_has(text, m.start(), m.end(), PHONE_KW):
+                continue
+            rule = "電話の語＋漢数字の電話番号"
+            hit = Hit("phone", Confidence.MEDIUM, m.group(0), m.start(), m.end(), rule)
+            if not mobile:
+                company, personal = _landline_context(text, m.start(), m.end())
+                if company and not personal:
+                    hit.confidence = Confidence.LOW  # 会社の代表番号（レターヘッド等）
+                    hit.rule += f"（近くに「{company}」の語があり、会社の番号とみなした）"
+                elif not personal:
+                    # 算用数字の固定電話と同じく、同じファイルに人の手がかりが無ければ 低 に落とす（_classify_addresses）
+                    hit.needs_person = True
+            hits.append(hit)
+    if "〒" in text:
+        for m in RE_KANJI_POSTAL_MARK.finditer(text):
+            if not m.group(1).startswith("〇〇〇"):
+                hits.append(Hit("postal_code", Confidence.MEDIUM, m.group(0), m.start(), m.end(), "〒＋漢数字の7桁"))
+    if "郵便番号" in text:
+        for m in RE_KANJI_POSTAL_LABEL.finditer(text):
+            if not m.group(1).startswith("〇〇〇"):
+                hits.append(
+                    Hit("postal_code", Confidence.MEDIUM, m.group(1), m.start(1), m.end(1), "郵便番号の語＋漢数字の7桁")
+                )
+    return hits
+
+
 def _detect_plain(text: str, header: str | None) -> list[Hit]:
     """1つの本文の検出（異体字は寄せて探し、値を元の字に戻す）。セレクタ・見えない字の扱いは _detect_uncached が受け持つ。"""
     original = text
@@ -2041,6 +2112,10 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
     romaji_hits = _romaji_label_hits(text)
     if romaji_hits:
         hits = _dedupe(hits + romaji_hits)
+    # 漢数字の電話・郵便番号も Rust 版の式に無いので、両方の経路の後で足す
+    kanji_hits = _kanji_number_hits(text)
+    if kanji_hits:
+        hits = _dedupe(hits + kanji_hits)
     hits = _address_spaced_hits(text, header, hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
@@ -3313,12 +3388,13 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
 # ---------------------------------------------------------------- マスク
 
 
-def _mask_digits_keep_last(value: str, keep: int = 4) -> str:
-    total = sum(c.isalnum() for c in value)
+def _mask_digits_keep_last(value: str, keep: int = 4, sep: str = "") -> str:
+    """英数字（と漢字・かな）を、末尾の keep 字だけ残して伏せる。sep の字は区切りとして残す。"""
+    total = sum(c.isalnum() and c not in sep for c in value)
     shown = 0
     out = []
     for c in value:
-        if c.isalnum():
+        if c.isalnum() and c not in sep:
             if total - shown <= keep:
                 out.append(c)
             else:
@@ -3341,7 +3417,7 @@ def mask_value(pii_type: str, value: str) -> str:
         local, _, domain = v.partition("@")
         return (local[:1] + "***@" + domain) if domain else v[:1] + "***"
     if pii_type == "postal_code":
-        return re.sub(r"[0-9]", "*", v[::-1], count=4)[::-1]
+        return re.sub(rf"[0-9{_KANJI_DIGITS}]", "*", v[::-1], count=4)[::-1]  # 「〒一〇〇-〇〇〇一」も下4桁を伏せる
     if pii_type in (
         "my_number",
         "credit_card",
@@ -3357,8 +3433,10 @@ def mask_value(pii_type: str, value: str) -> str:
         "phone",
     ):
         # 英数字が4字以下の短い値（保険証の記号・番号を分けた形の「03」「1」）は、残すと大半が見えるので全部伏せる
-        n = len(re.sub(r"[^0-9A-Za-z]", "", v))
-        return _mask_digits_keep_last(v, 4 if n > 6 else (2 if n > 4 else 0))
+        n = len(re.sub(r"[^0-9A-Za-z]", "", v.translate(_KANJI_TO_DIGIT)))  # 漢数字の電話も桁に数える
+        # 電話の長音の「ー」は文字の扱いだが、番号の中では区切り（「〇三ー一二三四ー五六七八」）。ほかの種類（口座の
+        # 「ミズホ ギンコー」）では伏せたままにする
+        return _mask_digits_keep_last(v, 4 if n > 6 else (2 if n > 4 else 0), "ー" if pii_type == "phone" else "")
     if pii_type == "name":
         return v[:1] + "＊" * max(1, min(len(v) - 1, 6))
     if pii_type == "address":

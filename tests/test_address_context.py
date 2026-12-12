@@ -152,6 +152,11 @@ def test_facility_list_with_phone_column_is_not_medium(tmp_path):
         ("携帯 090-1234-5678", "medium"),  # 携帯は人の手がかりを待たない
         ("TEL 03-1234-5678", "low"),  # 語の無い固定電話は、人の手がかりが無ければ 低
         ("氏名：山田太郎 TEL 03-1234-5678", "medium"),
+        # 漢数字で書いた番号も同じ（後段で足すので、人の手がかり待ちを足す側で付ける）
+        ("自宅 〇三ー一二三四ー五六七八", "medium"),
+        ("携帯 〇九〇ー一二三四ー五六七八", "medium"),
+        ("TEL 〇三ー一二三四ー五六七八", "low"),
+        ("氏名：山田太郎 TEL 〇三ー一二三四ー五六七八", "medium"),
     ],
 )
 def test_landline_waits_for_person(tmp_path, text, expected):

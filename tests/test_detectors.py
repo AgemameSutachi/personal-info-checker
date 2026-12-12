@@ -2063,3 +2063,74 @@ def test_bare_mobile_and_model_word_are_low():
     assert types_of("番号 09012345678") == {"phone": "low"}  # 区切りも電話の語も無い11桁
     assert types_of("電話 型番 0312345678") == {"phone": "low"}  # 電話の語の後ろに型番の語
     assert types_of("運転免許 有 個人番号 123456789018") == {"my_number": "high"}
+
+
+@pytest.mark.parametrize(
+    "text, pii_type, value, conf",
+    [
+        ("電話 〇三ー一二三四ー五六七八", "phone", "〇三ー一二三四ー五六七八", "MEDIUM"),
+        ("携帯 〇九〇‐一二三四‐五六七八", "phone", "〇九〇‐一二三四‐五六七八", "MEDIUM"),
+        ("TEL 〇九〇一二三四五六七八", "phone", "〇九〇一二三四五六七八", "MEDIUM"),  # 区切りなし
+        ("電話（〇三）一二三四ー五六七八", "phone", "(〇三)一二三四ー五六七八", "MEDIUM"),  # 全角の括弧は半角になる
+        ("電話 〇四五（六七八）九〇一二", "phone", "〇四五(六七八)九〇一二", "MEDIUM"),  # 名刺の縦書きの形
+        ("株式会社山田商事 電話 〇三ー一二三四ー五六七八", "phone", "〇三ー一二三四ー五六七八", "LOW"),
+        ("〒一〇〇-〇〇〇一 東京都千代田区", "postal_code", "〒一〇〇-〇〇〇一", "MEDIUM"),
+        ("〒一二三ー四五六七", "postal_code", "〒一二三ー四五六七", "MEDIUM"),
+        ("郵便番号 一〇〇ー〇〇〇一", "postal_code", "一〇〇ー〇〇〇一", "MEDIUM"),
+    ],
+)
+def test_kanji_number_phone_postal(text, pii_type, value, conf):
+    """漢数字で書いた電話番号・郵便番号（縦書きの文書・挨拶状）を拾う（両方の経路の後で足す）。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == pii_type]
+    assert [(h.value, h.confidence.name) for h in hits] == [(value, conf)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "電話番号：〇〇〇ー〇〇〇〇ー〇〇〇〇",  # 書式の見本
+        "電話 〇三ー〇〇〇〇ー〇〇〇〇",
+        "〒〇〇〇-〇〇〇〇",
+        "〇三ー一二三四ー五六七八",  # 電話の語が無い
+        "電話 一〇三ー一二三四ー五六七八",  # 長い漢数字の並びの途中
+        "令和二年三月一〇日 一二三四ー五六七八",
+        "フリーダイヤル 電話 〇一二〇ー一二三ー四五六",
+    ],
+)
+def test_kanji_number_phone_postal_not_found(text):
+    found = types_of(text)
+    assert "phone" not in found and "postal_code" not in found
+
+
+def test_kanji_number_mask():
+    """漢数字の値も、半角の数字の値と同じだけ伏せる（郵便番号は下4桁を伏せ・電話は下4桁だけ残す）。"""
+    assert mask_value("postal_code", "〒一〇〇-〇〇〇一") == "〒一〇〇-****"
+    assert mask_value("phone", "〇三ー一二三四ー五六七八") == "**ー****ー五六七八"
+    assert mask_value("phone", "03-1234-5678") == "**-****-5678"
+    # 「ー」を区切りとみなすのは電話だけ（口座名義の「ギンコー」の長音は今までどおり伏せる）
+    assert mask_value("bank_account", "ミズホ ギンコー 1234567") == "*** **** ***4567"
+
+
+@pytest.mark.parametrize(
+    "header, value, expected",
+    [
+        ("電話番号", "〇三ー一二三四ー五六七八", {"phone": "medium"}),
+        ("郵便番号", "一〇〇ー〇〇〇一", {"postal_code": "medium"}),
+        ("住所", "〒一〇〇ー〇〇〇一", {"postal_code": "medium"}),  # 住所の列でも郵便番号だけのセルは1件
+        ("住所", "〒100-0001", {"postal_code": "medium"}),
+        # 〇を伏せ字にした記入例と、頭が〇でない漢数字は拾わない（本文の経路と同じ線）
+        ("電話番号", "〇〇〇-〇〇〇〇-〇〇〇〇", {}),
+        ("携帯", "〇九〇ー〇〇〇〇ー〇〇〇〇", {}),
+        ("郵便番号", "〒〇〇〇-〇〇〇〇", {}),
+        ("電話番号", "二〇二四年一二月", {}),
+        # 算用数字の番号があれば、名前・地名の漢数字を桁に混ぜない
+        ("電話番号", "山田一郎 090-1234-5678", {"phone": "medium"}),
+        ("電話番号", "二丁目 03-1234-5678", {"phone": "medium"}),
+        ("郵便番号", "100-0001 三丁目", {"postal_code": "medium"}),
+    ],
+)
+def test_kanji_number_in_header_column(header, value, expected):
+    """表の列見出しが電話・郵便番号の列でも、漢数字の番号を算用数字と同じに扱う。"""
+    assert types_of(value, header) == expected

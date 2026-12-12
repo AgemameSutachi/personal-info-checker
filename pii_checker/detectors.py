@@ -2572,7 +2572,17 @@ _HONORIFIC_NOT_AFTER = "式子性態堂"
 # どれも名前の終わりの字にならない（客向けの文で「加盟店さま」のように多い）
 _HONORIFIC_NOT_NAME_END = "店者社先"
 # 「様」で終わる語のうち、終わりの2文字だけでは名前と分けられないもの（「美歩様」は名前なので「歩様」では落とさない）
-_HONORIFIC_LONG_WORDS = ("交差歩様",)  # 馬の歩き方（競馬の調教の寸評）
+# 「多様」「三様」は「宇喜多様」「東海林健三様」と分けられないので四字熟語のまま持つ。「御馳走さま」は「さま」を「様」に直して比べる
+_HONORIFIC_LONG_WORDS = (
+    "交差歩様",  # 馬の歩き方（競馬の調教の寸評）
+    "多種多様",
+    "種々多様",
+    "三者三様",
+    "百人百様",
+    "十人十様",
+    "二者二様",
+    "馳走様",
+)
 # 「よくある姓＋敬称」の値の末尾の敬称（RE_NAME_HONORIFIC の終わりと同じ並び）
 _RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|さま|先生|君|くん|ちゃん)\Z")
 _RE_SPACE_RUN = re.compile(r"[ 　\t]+")  # 宛名の値の中の空白・タブ（除外の語と比べる前に詰める）
@@ -3657,7 +3667,8 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
         elif h.rule == "漢字の名前＋様・殿":
             nxt = text[h.end : h.end + 1]
             # 敬称の前の空白・タブ（「神 様」「連絡先\t様」）は詰め、ひらがなの「さま」と末尾の「先生」は「様」に直して比べる
-            v = _RE_SPACE_RUN.sub("", h.value).replace("さま", "様")
+            w = _RE_SPACE_RUN.sub("", h.value)
+            v = w.replace("さま", "様")
             if v.endswith("先生"):
                 v = v[:-2] + "様"
             if (
@@ -3665,6 +3676,9 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                 or v.endswith(_HONORIFIC_LONG_WORDS)
                 or v[-2] in _HONORIFIC_NOT_NAME_END
                 or (nxt and nxt in _HONORIFIC_NOT_AFTER)
+                # 「様々」「多様化」（漢字の「様」でしか書かないので、さま・先生を直す前の値で見る）。
+                # 「化」は「西園寺先生化学」のように名前の後ろにも来るので「多様」で終わるときだけ
+                or (w.endswith("様") and (nxt == "々" or (nxt == "化" and w.endswith("多様"))))
             ):
                 continue
         out.append(h)

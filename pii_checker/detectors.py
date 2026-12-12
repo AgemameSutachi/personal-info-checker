@@ -599,13 +599,41 @@ def _spaced_honorific_hits(text: str) -> list[Hit]:
 # 「さまざま」「さまよう」（の活用）「すさまじい」の「さま」は敬称でない（「山田さまより」「山田さまじゃない」は敬称）。
 # 「皆さま」「お客さま」「神さま」は様の形と同じ決まりで落ちる
 _RE_SAMA = re.compile(r"(?<=[一-龥々ァ-ヶーぁ-ゖ])(?!(?<=す)さまじ)[ 　]?さま(?!ざま|よ[わいうえおっ])")
-_SAMA_WINDOW = 18  # カタカナの宛名の窓（姓＋区切り＋名＋空白）が収まる長さ
+_SAMA_WINDOW = 18  # カタカナの宛名の窓（姓＋区切り＋名＋空白）が収まる長さ（「さま」「先生」で共用）
+# 敬称「先生」（「山田太郎先生」「山田先生」「山田太郎 先生」）も、「さま」と同じく2字なので同じ作りで様の形の判定にかける。
+# 「高校の先生」「担任の先生」は手前に漢字が続かないので落ちる。「山田先生方」は様の形の「山田様方」と同じく「山田先生」を拾い、
+# 漢字の名前（姓の一覧に無いもの）の形では「様方」と同じく落ちる。
+# 「優先生産」「祖先生物」「取引先生活」は「…先」＋「生…」の語で敬称でないので、後ろが生の付く語の2字目なら拾わない
+# （「山田先生活動報告」のような宛名も落ちるが、語の切れ目を見分けられないので漏らす側に倒す）。
+# 表の見出しがつながった「緊急連絡先生年月日」も同じく「…先」＋「生年月日」なので拾わない
+_RE_SENSEI = re.compile(r"(?<=[一-龥々ァ-ヶーぁ-ゖ])[ 　]?先生(?![産活物徒息涯存命]|年月日)")
+# 漢字の名前（姓の一覧に無いもの）＋先生のうち、職・場所・立場・教科の語で終わるもの（「小学校先生」「主治医先生」「保健室先生」
+# 「非常勤先生」「教育実習先生」「生活指導先生」「高校数学先生」）は人の名でない。
+# 「士」「生」「学」は名にも来る（「篤士」「弥生」「学」）ので語で見る
+_SENSEI_ANY_STOP = re.compile(
+    r"(?:[長医師任授員校塾科部官手者家会室園院館所局課係班組諭話]|[博修弁理税]士|[議書育計労務養護]士|学生|院生|研修生|実習生"
+    r"|顧問|担当|監督|住職|大臣|常勤|実習|指導|数学|算数|英語|国語|理科|社会|音楽|体育|美術|書道|技術|家庭|保健|物理|化学"
+    r"|生物|地理|歴史|日本史|世界史|現代文|古典|経済|情報)$"
+)
 
 
 def _sama_hits(text: str) -> list[Hit]:
     """敬称を「さま」と書いた宛名を、「様」と書いたときと同じ規則名・確度で拾う。"""
+    return _honorific_alias_hits(text, _RE_SAMA)
+
+
+def _sensei_hits(text: str) -> list[Hit]:
+    """敬称を「先生」と書いた宛名を、「様」と書いたときと同じ規則名・確度で拾う。"""
+    return _honorific_alias_hits(text, _RE_SENSEI, _SENSEI_ANY_STOP)
+
+
+def _honorific_alias_hits(text: str, pattern: re.Pattern, any_stop: re.Pattern | None = None) -> list[Hit]:
+    """2字の敬称（pattern の末尾の2字）を「様」に書き換えて様の形の判定にかけ、当たりを元の位置へ戻して返す。
+
+    any_stop は、漢字の名前（姓の一覧に無いもの）の判定で、名前の部分がこれに当たれば落とす（敬称ごとの除外の語）。
+    """
     hits: list[Hit] = []
-    for t in _RE_SAMA.finditer(text):
+    for t in pattern.finditer(text):
         p = t.end() - 2
         lo = max(0, p - _SAMA_WINDOW)
         win = text[lo:p] + "様" + text[p + 2 : p + 3]
@@ -617,7 +645,11 @@ def _sama_hits(text: str) -> list[Hit]:
                     (m.start(), Confidence.MEDIUM if len(m.group(0)) >= 4 else Confidence.LOW, "よくある姓＋敬称")
                 )
         for m in RE_NAME_HONORIFIC_ANY.finditer(win):
-            if m.end() == end and not HONORIFIC_STOP.search(m.group(1)):
+            if (
+                m.end() == end
+                and not HONORIFIC_STOP.search(m.group(1))
+                and not (any_stop and any_stop.search(m.group(1)))
+            ):
                 found.append((m.start(), Confidence.LOW, "漢字の名前＋様・殿"))
         for h in _kana_name_hits(win) + _hira_name_hits(win) + _spaced_honorific_hits(win):
             if h.end == end:
@@ -2292,6 +2324,11 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         sama_hits = _sama_hits(text)
         if sama_hits:
             hits = _dedupe(hits + sama_hits)
+    if "先生" in text:
+        # 敬称「先生」も Rust 版の式に無いので、両方の経路の後で足す
+        sensei_hits = _sensei_hits(text)
+        if sensei_hits:
+            hits = _dedupe(hits + sensei_hits)
     # ローマ字の氏名と、見出し語に括弧の注記が付く氏名も Rust 版の式に無いので、両方の経路の後で足す
     label_hits = _romaji_label_hits(text) + _label_note_hits(text)
     if label_hits:
@@ -2419,7 +2456,7 @@ _HONORIFIC_NOT_NAME_END = "店者社先"
 # 「様」で終わる語のうち、終わりの2文字だけでは名前と分けられないもの（「美歩様」は名前なので「歩様」では落とさない）
 _HONORIFIC_LONG_WORDS = ("交差歩様",)  # 馬の歩き方（競馬の調教の寸評）
 # 「よくある姓＋敬称」の値の末尾の敬称（RE_NAME_HONORIFIC の終わりと同じ並び）
-_RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|さま|君|くん|ちゃん)\Z")
+_RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|さま|先生|君|くん|ちゃん)\Z")
 # 手がかり語の無い番号の形（数字ばかりの並びの中にあれば、数値のデータとみなして捨てる）
 _BARE_NUMBER_RULES = frozenset(
     {
@@ -3499,8 +3536,10 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                 continue
         elif h.rule == "漢字の名前＋様・殿":
             nxt = text[h.end : h.end + 1]
-            # 敬称の前の空白（「神 様」）は詰め、ひらがなの「さま」は「様」に直して比べる
+            # 敬称の前の空白（「神 様」）は詰め、ひらがなの「さま」と末尾の「先生」は「様」に直して比べる
             v = h.value.replace(" ", "").replace("　", "").replace("さま", "様")
+            if v.endswith("先生"):
+                v = v[:-2] + "様"
             if (
                 v[-2:] in _HONORIFIC_WORDS
                 or v.endswith(_HONORIFIC_LONG_WORDS)

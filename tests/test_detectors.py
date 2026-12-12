@@ -151,6 +151,15 @@ def test_near_hash_still_found(text, expected):
         ("帳票出力様式", "name"),
         ("生物の遺伝子多様性", "name"),
         ("野球名誉殿堂", "name"),
+        # 「様」を含む慣用の語（四字熟語・様々・多様化・御馳走さま）
+        ("多種多様な人材", "name"),
+        ("種々多様な意見", "name"),
+        ("三者三様の答え", "name"),
+        ("百人百様の考え", "name"),
+        ("各種業界様々な事例", "name"),
+        ("組織の人材多様化", "name"),
+        ("御馳走さまでした", "name"),
+        ("昨日は御馳走様", "name"),
     ],
 )
 def test_shape_only_false_positive(text, pii_type):
@@ -176,6 +185,13 @@ def test_shape_only_false_positive(text, pii_type):
         ("山田健一様", "name"),
         ("佐藤和正様", "name"),
         ("鈴木一郎殿", "name"),
+        # 慣用の「様」の除外と同じ並びで終わる名前・後ろが「化」で始まる語
+        ("宇喜多様", "name"),
+        ("東海林健三様", "name"),
+        ("2限 西園寺先生化学", "name"),
+        ("東海林様化粧品サンプル送付", "name"),
+        ("2限 宇喜多先生化学", "name"),
+        ("宇喜多さま化粧品", "name"),
     ],
 )
 def test_shape_filter_keeps_real_ones(text, expected):

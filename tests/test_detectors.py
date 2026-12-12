@@ -758,6 +758,65 @@ def test_hiragana_name_honorific_not_found(text):
 
 
 @pytest.mark.parametrize(
+    "text, value, conf, rule",
+    [
+        ("山田さま", "山田さま", "LOW", "よくある姓＋敬称"),
+        ("山田太郎さまへ", "山田太郎さま", "MEDIUM", "よくある姓＋敬称"),
+        ("山田 太郎 さま", "山田 太郎 さま", "MEDIUM", "よくある姓＋敬称"),
+        ("山田太郎　さま", "山田太郎 さま", "MEDIUM", "よくある姓＋敬称"),  # 全角の空白は normalize で半角になる
+        ("田中部長さま", "田中部長さま", "MEDIUM", "よくある姓＋敬称"),
+        ("山田さまよりご連絡", "山田さま", "LOW", "よくある姓＋敬称"),  # 「さまよう」と違う
+        ("田中さまじゃない？", "田中さま", "LOW", "よくある姓＋敬称"),  # 「すさまじい」と違う
+        ("宮沢賢治さま", "宮沢賢治さま", "LOW", "漢字の名前＋様・殿"),  # 姓の一覧に無い姓
+        ("ヤマダタロウさま", "ヤマダタロウさま", "LOW", "カタカナのよくある姓（＋名）＋様・殿"),
+        ("ヤマダ タロウさま", "ヤマダ タロウさま", "MEDIUM", "カタカナのよくある姓（＋名）＋様・殿"),
+        ("やまだ たろう さま", "やまだ たろう さま", "MEDIUM", "ひらがなのよくある姓（＋名）＋様・殿"),
+        ("やまだ やすさま", "やまだ やすさま", "MEDIUM", "ひらがなのよくある姓（＋名）＋様・殿"),  # 「す」で終わる名
+    ],
+)
+def test_name_hiragana_sama(text, value, conf, rule):
+    """敬称をひらがなで「さま」と書いた宛名を、「様」と書いたときと同じ規則・確度で拾う。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name, h.rule) for h in hits] == [(value, conf, rule)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+def test_name_hiragana_sama_mixed_with_others():
+    """「様」と「さま」の宛名が並んでも1件ずつ拾い、手前の「お客さま」は拾わない。"""
+    names = [h.value for h in detect(normalize("お客さまの山田さま、田中様、鈴木花子さま")) if h.pii_type == "name"]
+    assert names == ["山田さま", "田中様", "鈴木花子さま"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "皆さま・お客さま・神さま・王さま・お子さま・奥さま・旦那さま",
+        "お疲れさまです・ご苦労さまでした・おかげさまで・お互いさま",
+        "関係者さま・担当者さま・ご家族さま",  # 様の形と同じ除外の語
+        "さまざまな人・いろいろさまざま・森をさまよう・すさまじい",
+        "あからさま・ありさま",
+        "用紙を上下逆さまにセットしない・画像が天地逆さまに出る・左右逆さま",
+        "たなかさん",
+        # 直前が店・者・社・先の立場・相手先の語（「様」の形でも拾わない）
+        "個人事業主の加盟店さま・生産者さま・口座開設者さま・協力会社さま・お得意先さま",
+        "個人事業主の加盟店様・生産者様・口座開設者様・協力会社様・お得意先様",
+    ],
+)
+def test_name_hiragana_sama_not_found(text):
+    assert "name" not in types_of(text)
+
+
+def test_name_hiragana_sama_same_key_as_kanji():
+    """異なる値の数えでは「さま」も敬称として外し、「様」の形と同じ値に扱う。"""
+    from pii_checker.engine import distinct_key
+
+    assert (
+        distinct_key("name", "山田太郎さま") == distinct_key("name", "山田太郎様") == distinct_key("name", "山田太郎")
+    )
+
+
+@pytest.mark.parametrize(
     "text, value, conf",
     [
         ("氏名: Taro Yamada", "Taro Yamada", "MEDIUM"),

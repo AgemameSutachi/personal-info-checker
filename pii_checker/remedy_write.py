@@ -193,7 +193,7 @@ class DummyMaker:
 # 列見出し（「氏名」を含む語）とみなされ、その下のセルまで氏名として拾い直されるため
 LABEL_NAMES = {"name": "人名"}
 # 氏名の値の末尾の敬称（前の空白ごと）。「人名A 様」のように残す
-HONORIFIC_TAIL = re.compile(r"\s*(?:様方|様|殿|さん|君|くん|ちゃん)$")
+HONORIFIC_TAIL = re.compile(r"\s*(?:様方|様|殿|さん|さま方|さま|君|くん|ちゃん)$")
 
 
 def known_key(value: str) -> str:

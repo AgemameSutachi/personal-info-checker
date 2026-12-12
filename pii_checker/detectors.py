@@ -593,6 +593,42 @@ def _spaced_honorific_hits(text: str) -> list[Hit]:
     return hits
 
 
+# ひらがなで書いた敬称「さま」（「山田太郎さま」「ヤマダタロウさま」「山田太郎 さま」）。Rust 版の式は「様」だけなので、
+# 「さま」の手前の窓の「さま」を「様」に書き換えて様の形の判定（よくある姓＋敬称・漢字の名前・カタカナとひらがなの宛名・
+# 敬称の前の空白）にかけ、その「様」で終わる当たりを元の位置へ戻して足す。値は「さま」を含む元の並び。
+# 「さまざま」「さまよう」（の活用）「すさまじい」の「さま」は敬称でない（「山田さまより」「山田さまじゃない」は敬称）。
+# 「皆さま」「お客さま」「神さま」は様の形と同じ決まりで落ちる
+_RE_SAMA = re.compile(r"(?<=[一-龥々ァ-ヶーぁ-ゖ])(?!(?<=す)さまじ)[ 　]?さま(?!ざま|よ[わいうえおっ])")
+_SAMA_WINDOW = 18  # カタカナの宛名の窓（姓＋区切り＋名＋空白）が収まる長さ
+
+
+def _sama_hits(text: str) -> list[Hit]:
+    """敬称を「さま」と書いた宛名を、「様」と書いたときと同じ規則名・確度で拾う。"""
+    hits: list[Hit] = []
+    for t in _RE_SAMA.finditer(text):
+        p = t.end() - 2
+        lo = max(0, p - _SAMA_WINDOW)
+        win = text[lo:p] + "様" + text[p + 2 : p + 3]
+        end = p - lo + 1
+        found: list[tuple[int, Confidence, str]] = []
+        for m in iter_name_honorific(win):
+            if m.end() == end:
+                found.append(
+                    (m.start(), Confidence.MEDIUM if len(m.group(0)) >= 4 else Confidence.LOW, "よくある姓＋敬称")
+                )
+        for m in RE_NAME_HONORIFIC_ANY.finditer(win):
+            if m.end() == end and not HONORIFIC_STOP.search(m.group(1)):
+                found.append((m.start(), Confidence.LOW, "漢字の名前＋様・殿"))
+        for h in _kana_name_hits(win) + _hira_name_hits(win) + _spaced_honorific_hits(win):
+            if h.end == end:
+                found.append((h.start, h.confidence, h.rule))
+        for s, conf, rule in found:
+            if s == 0 and lo > 0:
+                continue  # 窓の頭から始まるものは、手前の字（漢字が続くか）を確かめられない
+            hits.append(Hit("name", conf, text[lo + s : p + 2], lo + s, p + 2, rule))
+    return hits
+
+
 NAME_LABEL_EN_RULE = "英語の氏名の見出し語＋よくある姓の名前"
 # 「My name: 山田太郎」「the name: …」のように、空白を挟んで前に置いても別の物の名前にならない語（小文字で比べる）
 EN_NAME_LABEL_OK_BEFORE = frozenset(
@@ -689,7 +725,7 @@ _ROMAJI_NOT_NAMES = frozenset(
     ).split()
 )
 # 2語目がこの語なら地名（「Kita Ku」「Aichi Ken」「Kawasaki Shi」「Narita Kuko」）とみなす。小文字で比べる
-_RE_HONORIFIC_AFTER_ROMAJI = re.compile(r"[ 　]?(?:様|殿)")
+_RE_HONORIFIC_AFTER_ROMAJI = re.compile(r"[ 　]?(?:様|殿|さま)")
 _ROMAJI_PLACE_TAILS = frozenset("ku shi ken to fu cho machi gun mura son kuko eki".split())
 # 見出し語の後のローマ字の氏名（「氏名: Taro Yamada」「氏名：YAMADA Taro」「Name: Yamada, Taro」「氏名: Shōhei Ōtani」）。
 # 語は頭文字だけ大文字か全部大文字。2語の間は空白か「,」（姓を先に書く形）。
@@ -1369,14 +1405,14 @@ _RE_ORG_NAME = re.compile(
     r"(?<![A-Za-z])(?:Inc|Corp|Corporation|Co\.,? ?Ltd|Ltd|LLC|Holdings|PLC)(?![A-Za-z])",
     re.I,
 )
-_RE_HONORIFIC_IN_VALUE = re.compile(r"様|殿|さん")
+_RE_HONORIFIC_IN_VALUE = re.compile(r"様|殿|さん|さま")
 _RE_WHITESPACE = re.compile(r"\s+")
 _RE_ORG_PREFIX = re.compile(r"株式会社|有限会社|合同会社|[(（](?:株|有|同)[)）]|㈱|㈲")
 _RE_KANJI = re.compile(r"[一-龥々]")
 
 
 def name_value_has_honorific(value: str) -> bool:
-    """氏名の列の値が敬称（様・殿・さん）を含むか（人宛ての宛名。会社名の列でも人として扱う）。"""
+    """氏名の列の値が敬称（様・殿・さん・さま）を含むか（人宛ての宛名。会社名の列でも人として扱う）。"""
     return bool(_RE_HONORIFIC_IN_VALUE.search(value))
 
 
@@ -2169,6 +2205,11 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         kana_hits = _kana_name_hits(text) + _hira_name_hits(text) + _spaced_honorific_hits(text)
         if kana_hits:
             hits = _dedupe(hits + kana_hits)
+    if "さま" in text:
+        # ひらがなの敬称「さま」も Rust 版の式に無いので、両方の経路の後で足す
+        sama_hits = _sama_hits(text)
+        if sama_hits:
+            hits = _dedupe(hits + sama_hits)
     # ローマ字の氏名も Rust 版の式に無いので、両方の経路の後で足す
     romaji_hits = _romaji_label_hits(text)
     if romaji_hits:
@@ -2278,6 +2319,7 @@ _HONORIFIC_WORDS = (
     "各様",
     "神様",
     "王様",
+    "逆様",  # 「上下逆さま」「天地逆さま」
     "宮殿",
     "神殿",
     "本殿",
@@ -2289,10 +2331,13 @@ _HONORIFIC_WORDS = (
 )
 # 様式・様子・多様性・様態・殿堂（「様相」は「○○様相談」のように人の名前の後ろにも来るので入れない）
 _HONORIFIC_NOT_AFTER = "式子性態堂"
+# 敬称の直前がこの字なら、人の名前ではなく立場・相手先の語（「加盟店様」「事業者様」「協力会社様」「得意先様」）。
+# どれも名前の終わりの字にならない（客向けの文で「加盟店さま」のように多い）
+_HONORIFIC_NOT_NAME_END = "店者社先"
 # 「様」で終わる語のうち、終わりの2文字だけでは名前と分けられないもの（「美歩様」は名前なので「歩様」では落とさない）
 _HONORIFIC_LONG_WORDS = ("交差歩様",)  # 馬の歩き方（競馬の調教の寸評）
 # 「よくある姓＋敬称」の値の末尾の敬称（RE_NAME_HONORIFIC の終わりと同じ並び）
-_RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|君|くん|ちゃん)\Z")
+_RE_HONORIFIC_TAIL = re.compile(r"(?:様|殿|さん|さま|君|くん|ちゃん)\Z")
 # 手がかり語の無い番号の形（数字ばかりの並びの中にあれば、数値のデータとみなして捨てる）
 _BARE_NUMBER_RULES = frozenset(
     {
@@ -3372,8 +3417,14 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                 continue
         elif h.rule == "漢字の名前＋様・殿":
             nxt = text[h.end : h.end + 1]
-            v = h.value.replace(" ", "").replace("　", "")  # 敬称の前の空白（「神 様」）は詰めて比べる
-            if v[-2:] in _HONORIFIC_WORDS or v.endswith(_HONORIFIC_LONG_WORDS) or (nxt and nxt in _HONORIFIC_NOT_AFTER):
+            # 敬称の前の空白（「神 様」）は詰め、ひらがなの「さま」は「様」に直して比べる
+            v = h.value.replace(" ", "").replace("　", "").replace("さま", "様")
+            if (
+                v[-2:] in _HONORIFIC_WORDS
+                or v.endswith(_HONORIFIC_LONG_WORDS)
+                or v[-2] in _HONORIFIC_NOT_NAME_END
+                or (nxt and nxt in _HONORIFIC_NOT_AFTER)
+            ):
                 continue
         out.append(h)
     return out

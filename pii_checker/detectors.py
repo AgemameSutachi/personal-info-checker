@@ -838,6 +838,88 @@ def _romaji_label_hits(text: str) -> list[Hit]:
     return hits
 
 
+# 見出し語の後ろに括弧の注記が付く形（「氏名（フリガナ）ヤマダ タロウ」「お名前（カナ）：ヤマダ タロウ」「氏名（漢字）山田太郎」）。
+# Rust 版の式は見出し語の直後に区切りを求めるので、注記を外して「見出し語＋：＋値」の窓に組み直し、見出し語の形
+# （RE_NAME_LABEL・ローマ字の形）にかけて、当たりを元の位置へ戻して足す。規則名・確度は見出し語の形と同じなので、
+# 会社・部署・見出し語の並びの除外（_drop_false_shapes）もそのままかかる。
+# 注記の後ろの区切りが「:」「=」でない形（区切りなし・空白だけ）は記入欄の説明の文（「氏名（フリガナ）は全角で」
+# 「氏名（漢字）欄」「氏名（注） 下記参照」）と見分けにくいので、値の頭がカタカナの語・よくある姓で始まる語・
+# 空白で分けたひらがなの2語（説明の文はふつう空白で語を分けない）・ローマ字の名前のものだけにし、値はその語で切る
+# （1行の帳票の「氏名（フリガナ）ヤマダタロウ 電話 …」の後ろの欄を値に入れない）。区切りの無い形は改行をまたがない。
+# 見出し語と括弧のあいだの空白（「氏名 （フリガナ）」）も許す
+_RE_NAME_LABEL_NOTE = re.compile(rf"({NAME_LABEL_WORDS})[ 　]{{0,2}}[（(【〔\[]([^）)】〕\]\n]{{1,10}})[）)】〕\]]")
+# 会社・法人の略号の注記（「宛名（株）山田」の後ろは会社の名前）
+# 合名会社の「名」は入れない（姓と名を分けた帳票の「氏名（名）太郎」のほうがずっと多い）
+_ORG_ABBREV_NOTES = frozenset("株 有 同 合 資 社 財 医 学 宗 福 特非 一社 一財 公社 公財 NPO".split())
+_RE_NAME_LABEL_WORD = re.compile(NAME_LABEL_WORDS)
+_RE_LABEL_SEP = re.compile(LABEL_SEP)
+# 長音を含むカタカナの語（「パートナー」「ユーザー」）は名と読まない（カタカナの宛名と同じ）
+_RE_KATAKANA_WORD = re.compile(r"[ァ-ヶ]{2,}")
+_RE_HIRAGANA_WORD = re.compile(r"[ぁ-ゖー]+")
+_RE_GIVEN_KANJI = re.compile(r"[一-龥々]{1,3}")
+_LABEL_NOTE_WINDOW = 40  # 値（名前の2語・ローマ字の2語）が収まる長さ
+
+
+def _label_note_loose_value(value: str) -> str | None:
+    """区切りが「:」「=」でない形の値から、名前と読める頭の1語か2語を返す（読めなければ None）。"""
+    words = _RE_SPACE.split(value)
+    w0 = words[0]
+    w1 = words[1] if len(words) >= 2 else ""
+    # 2語目が次の欄の見出し語（「氏名（姓）山田　氏名（名）太郎」の「氏名」）なら1語目だけ
+    if w1 and (
+        _RE_NAME_LABEL_WORD.match(w1) or (w1 not in _KANA_NAMES_LIKE_HEADER and header_category(w1) is not None)
+    ):
+        w1 = ""
+    two = value[: len(w0) + 1 + len(w1)]  # 2語のあいだの空白は1字（RE_NAME_LABEL の値の形）
+    if _RE_KATAKANA_WORD.fullmatch(w0):
+        return two if w1 and _RE_KATAKANA_WORD.fullmatch(w1) else w0
+    if len(w0) >= 2 and w1 and _RE_HIRAGANA_WORD.fullmatch(w0) and _RE_HIRAGANA_WORD.fullmatch(w1):
+        return two
+    if _RE_SURNAME_WORD.match(w0):
+        return two if w1 and _RE_SURNAME_WORD.fullmatch(w0) and _RE_GIVEN_KANJI.fullmatch(w1) else w0
+    return None
+
+
+def _label_note_hits(text: str) -> list[Hit]:
+    """見出し語と値の間に括弧の注記がある氏名を、注記の無い見出し語の形と同じ規則名・確度で拾う。"""
+    hits: list[Hit] = []
+    for t in _RE_NAME_LABEL_NOTE.finditer(text):
+        note = t.group(2).strip()
+        # 英数字だけの注記はログ・コードの識別子（「最終宛先[JJSCJD00] パートナー[…]」）。会社の略号の後ろは会社の名前
+        if note.isascii() or note in _ORG_ABBREV_NOTES:
+            continue
+        sep = _RE_LABEL_SEP.match(text, t.end())
+        v = sep.end() if sep is not None else t.end()
+        colon = sep is not None and any(c in sep.group() for c in ":：=")
+        # 窓の頭の区切りは、元の区切りが「:」「=」なら「：」、そうでなければ空白（「：」の後ろの \s* が改行を越えないように）
+        prefix = t.group(1) + ("：" if colon else " ")
+        win = prefix + text[v : v + _LABEL_NOTE_WINDOW]
+        shift = v - len(prefix)  # 窓の位置 → 本文の位置
+        # 物の名前の項目（「ファイルの名前（英字）: 山田太郎」）は、注記の無い形と同じく 低
+        thing = _RE_THING_LABEL_BEFORE.search(text[max(0, t.start() - 20) : t.start()] + t.group(1) + "：") is not None
+        found: list[Hit] = []
+        m = RE_NAME_LABEL.match(win)
+        if m is not None:
+            value = m.group(1)
+            if not colon:
+                value = _label_note_loose_value(value)
+            elif (w := _RE_SPACE.split(value, maxsplit=1))[1:] and _RE_NAME_LABEL_WORD.match(w[1]):
+                value = w[0]  # 「お名前（姓）：山田　お名前（名）：太郎」の次の欄の見出し語は値に入れない
+            if value is not None:
+                s = m.start(1) + shift
+                found.append(Hit("name", Confidence.MEDIUM, value, s, s + len(value), "氏名の見出し語＋名前"))
+        for h in _romaji_label_hits(win):
+            if h.start >= len(prefix):
+                h.start += shift
+                h.end += shift
+                found.append(h)
+        for h in found:
+            if thing and h.confidence == Confidence.MEDIUM:
+                h.confidence, h.rule = Confidence.LOW, h.rule + NAME_LABEL_THING_NOTE
+            hits.append(h)
+    return hits
+
+
 SENSITIVE_WORDS = r"(?:病名|病歴|既往歴|診断名|傷病名|障害等級|障害者手帳|犯罪歴|前科|信仰|宗教|信条|本籍)"
 RE_SENSITIVE = re.compile(
     # 区切りは氏名と同じく引用符・「=」・XML のタグ（`<病名>…`）も読む。空白の区切り（「病名 不明」）は今までどおり読まない
@@ -2210,10 +2292,10 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         sama_hits = _sama_hits(text)
         if sama_hits:
             hits = _dedupe(hits + sama_hits)
-    # ローマ字の氏名も Rust 版の式に無いので、両方の経路の後で足す
-    romaji_hits = _romaji_label_hits(text)
-    if romaji_hits:
-        hits = _dedupe(hits + romaji_hits)
+    # ローマ字の氏名と、見出し語に括弧の注記が付く氏名も Rust 版の式に無いので、両方の経路の後で足す
+    label_hits = _romaji_label_hits(text) + _label_note_hits(text)
+    if label_hits:
+        hits = _dedupe(hits + label_hits)
     # 漢数字の電話・郵便番号も Rust 版の式に無いので、両方の経路の後で足す
     kanji_hits = _kanji_number_hits(text)
     if kanji_hits:

@@ -1071,6 +1071,68 @@ def test_name_honorific_after_space_not_found(text):
     assert "name" not in types_of(text)
 
 
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    "text, value, conf, rule",
+    [
+        ("山田太郎  様", "山田太郎  様", "MEDIUM", "よくある姓＋敬称"),
+        ("山田太郎　　様", "山田太郎  様", "MEDIUM", "よくある姓＋敬称"),  # 全角の空白は normalize で半角になる
+        ("山田太郎\t様", "山田太郎\t様", "MEDIUM", "よくある姓＋敬称"),
+        ("山田太郎 　殿", "山田太郎  殿", "MEDIUM", "よくある姓＋敬称"),
+        ("山田  様", "山田  様", "MEDIUM", "よくある姓＋敬称"),  # 空白1つの「山田 様」と同じ 中
+        ("宛名は山田太郎          様です", "山田太郎          様", "MEDIUM", "よくある姓＋敬称"),  # 空白10個まで
+        ("山田太郎  様方", "山田太郎  様", "MEDIUM", "よくある姓＋敬称"),
+        ("東海林健一  様", "東海林健一  様", "LOW", "漢字の名前＋様・殿"),
+        ("ヤマダ タロウ  様", "ヤマダ タロウ  様", "MEDIUM", "カタカナのよくある姓（＋名）＋様・殿"),
+        ("やまだ たろう\t殿", "やまだ たろう\t殿", "MEDIUM", "ひらがなのよくある姓（＋名）＋様・殿"),
+        ("山田太郎  さま", "山田太郎  さま", "MEDIUM", "よくある姓＋敬称"),
+        ("ヤマダタロウ\tさま", "ヤマダタロウ\tさま", "LOW", "カタカナのよくある姓（＋名）＋様・殿"),
+        ("山田太郎  先生", "山田太郎  先生", "MEDIUM", "よくある姓＋敬称"),
+    ],
+)
+def test_name_honorific_after_multi_space(monkeypatch, text, value, conf, rule, use_rust):
+    """敬称の前の空白が重なる・タブの宛名を、空白1つの形と同じ規則名・確度で拾う（値は空白の並びと敬称を含む）。"""
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name, h.rule) for h in hits] == [(value, conf, rule)]
+    assert t[hits[0].start : hits[0].end] == value
+    detectors._short_cache.clear()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "お客  様",
+        "皆\t様",
+        "システムの仕  様",
+        "山田太郎  様式第1号",
+        "記念  殿堂",
+        "各位　　様",
+        "東海林健一  様方",
+        "山田太郎           様",  # 空白11個は表を空白でそろえた別の欄とみなす
+        "担任の  先生",
+        "優先  生産",
+        "山田太郎  さまざまな",
+        "山田太郎  先生年月日",
+        # 敬称の前のタブは、除外の語と比べる前に空白と同じく詰める
+        "関係者\t様",
+        "関係者\t殿",
+        "連絡先\t様",
+        "申込者\t様",
+        "緊急連絡先\tさま",
+    ],
+)
+def test_name_honorific_after_multi_space_not_found(text):
+    assert "name" not in types_of(text)
+
+
 @pytest.mark.parametrize(
     "text",
     [

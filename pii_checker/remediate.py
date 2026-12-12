@@ -93,7 +93,7 @@ LAYOUT_METHODS = {
     "access": ("delete_rows", "delete_columns", "dummy", "delete_table"),
     "oracle_exp": ("delete_rows", "delete_columns", "dummy", "delete_table"),
     "oracle_expdp": ("delete_rows", "dummy"),  # 列・表の削除は、圧縮された DDL を書き換えられないため選べない
-    "pdf": ("redact", "delete_pages"),
+    "pdf": ("redact", "dummy", "delete_pages"),
     "docx": ("dummy", "delete_paragraphs", "delete_rows", "delete_columns"),
     "pptx": ("dummy", "delete_slides"),
     "photo": ("strip_photo_meta",),  # 写真の情報は塊ごとまとめて消す（種類・確度で選んで一部だけ消すことはしない）
@@ -2142,6 +2142,20 @@ def office_preview(
             if ocr:
                 notes.append(
                     "画像の中の文字を OCR で読んだ検出は、画像のその部分の画素を黒く塗りつぶします"
+                    "（OCR の位置は近似なので、少し広めに塗ります）"
+                )
+        elif method == "dummy":
+            changes["pages"] = len(pages)
+            out["summary"] = (
+                f"{len(pages)} ページの検出 {len(spans):,} 件を置き換えます（{DUMMY_MODES[p['dummy_mode']]}）"
+            )
+            warns.append(
+                "PDF のダミー化は、値の文字を取り除いて白く塗り、その上にダミーの文字を書き込みます。元に戻せません。"
+                "書き込んだ文字の字形・大きさは元と変わり、文字を抜き出すと行の後ろに並ぶことがあります"
+            )
+            if ocr:
+                notes.append(
+                    "画像の中の文字を OCR で読んだ検出は、画像のその部分の画素を白く塗り、ダミーの文字を書き込みます"
                     "（OCR の位置は近似なので、少し広めに塗ります）"
                 )
         else:

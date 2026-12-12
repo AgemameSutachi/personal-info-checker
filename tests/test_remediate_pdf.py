@@ -163,7 +163,8 @@ def test_pdf_redact_removes_text_everywhere_and_keeps_the_rest(tmp_path, trash):
     svc, store, job = make_service(tmp_path, [p])
     a = analyze(svc, job, p)
     assert a.info["methods"]["redact"]["available"] and a.info["methods"]["delete_pages"]["available"]
-    assert "delete_rows" not in a.info["methods"] and "dummy" not in a.info["methods"] and a.view()["sheets"] == []
+    assert a.info["methods"]["dummy"]["available"]  # PDF のダミー化（白で消して文字を書き込む）
+    assert "delete_rows" not in a.info["methods"] and a.view()["sheets"] == []
     assert a.view()["sheet_word"] == "シート"
     pv = svc.preview(job, str(p), {"method": "redact", "confidences": ALL_RANKS})
     assert "文字そのもの" in pv["summary"] and any("元に戻せません" in w for w in pv["warnings"] + pv["notes"])
@@ -190,6 +191,24 @@ def test_pdf_redact_removes_text_everywhere_and_keeps_the_rest(tmp_path, trash):
         assert not list(doc[0].annots() or [])
     assert r["changed"]["pages"] == 2 and r["changed"]["regions"] >= 4 and r["changed"]["cleaned"] >= 4
     assert [f.read_bytes() for f in trash.files()] == [original]  # 元はごみ箱へ
+    assert not new_tmp_files(p.parent)
+
+
+def test_pdf_dummy_writes_labels_where_values_were(tmp_path, trash):
+    """PDF のダミー化: 値の文字は取り除き、白く塗った所に「メールアドレスA」などを書き込む。ほかの文字は残す。"""
+    p = build_pdf(tmp_path)
+    svc, store, job = make_service(tmp_path, [p])
+    analyze(svc, job, p)
+    pv = svc.preview(job, str(p), {"method": "dummy", "dummy_mode": "label", "confidences": ALL_RANKS})
+    assert "置き換えます" in pv["summary"] and any("白く塗り" in w for w in pv["warnings"])
+    r = run(svc, job, p, method="dummy", dummy_mode="label", confidences=ALL_RANKS)
+    assert r["state"] == "done", r
+    assert r["remaining"]["total"] == 0
+    text = pdf_text(p)
+    for needle in (PDF_MAIL, PDF_PHONE, PDF_JP_PHONE, PDF_PAGE2_MAIL):
+        assert needle not in text, needle
+    assert "メールアドレスA" in text and "電話番号A" in text
+    assert "Contact:" in text and "This line has nothing personal." in text
     assert not new_tmp_files(p.parent)
 
 

@@ -36,6 +36,13 @@ class DesktopApi:
         result = self._window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=True)
         return list(result or [])
 
+    def pick_files(self):
+        """ダミー化するファイルを選ぶ（複数可）。"""
+        import webview
+
+        result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
+        return list(result or [])
+
     def reveal(self, path: str):
         """エクスプローラーで、そのファイルの場所を開いて選択する（アーカイブの中身なら外側のファイル）。"""
         import subprocess

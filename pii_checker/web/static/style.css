@@ -288,6 +288,21 @@ dialog .close { font-size: 14px; padding: 6px 12px; }
   #table[data-tab="diff"] td.path { min-width: 160px; }
 }
 
+/* ---------------------------------------------------------------- ダミー化した写し */
+button.side-sub { margin-top: 8px; }
+.dm-set { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; padding: 4px 12px 10px; max-width: 820px; }
+.dm-set legend { font-weight: 600; padding: 0 6px; }
+.dm-types { display: grid; grid-template-columns: repeat(auto-fill, minmax(13em, 1fr)); gap: 4px 12px; margin: 6px 0 0 24px; }
+.dm-types .inline-check { margin-left: 0; }
+.dm-result { margin-top: 18px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); max-width: 980px; }
+.dm-result h3 { margin: 0 0 8px; font-size: 16px; }
+.dm-list { list-style: none; padding: 0; margin: 0; }
+.dm-list li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.dm-list li:first-child { border-top: 0; }
+.dm-list li.dm-err { color: var(--danger); }
+.dm-list li.dm-none { color: var(--muted); }
+.dm-warn { color: var(--danger); font-weight: 600; }
+
 /* ---------------------------------------------------------------- 検査する場所の指定方法（フォルダ／接続方式） */
 .mode-pick { border: 0; padding: 0; margin: 12px 0 4px; min-width: 0; max-width: 820px; }
 .mode-pick legend { font-weight: 600; padding: 0; margin-bottom: 6px; }

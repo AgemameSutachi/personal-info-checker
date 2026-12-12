@@ -11,6 +11,8 @@
   メモリの中だけで返す（/api/jobs/{id}/reveal。ほかの API と同じトークンの守りの内側）。
 - 検査は何も書き込まない。画面で対処を選んで実行したときだけ、そのファイルを書き換える（元の写しは作らず、元はごみ箱へ。
   /api/jobs/{id}/remedy/*。ほかの API と同じトークン・Host・独自ヘッダーの守りの内側）。
+- ダミー化した写し（/api/dummy）は、元のファイルを変えず、別の名前の新しいファイルだけを書く。元の値とダミーの対応表は、
+  利用者が選んだときだけ手元の CSV に書き、応答には入れない。
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -327,6 +330,84 @@ def create_app(
         d["connection_kinds"] = KINDS
         d["encodings"] = ENCODINGS
         return d
+
+    # ダミー化した写しを作るのは一度に1つだけ（重いファイルを並べて走らせ、メモリを食い合わないように）
+    dummy_lock = threading.Lock()
+
+    @app.get("/api/dummy/options")
+    def dummy_options():
+        """ダミー化した写しの画面に出す選び（種類・作り方・対応している形式）。"""
+        from ..dummy_copy import DEFAULT_MODE, SUPPORTED_TEXT, type_choices
+        from ..remedy_write import DUMMY_MODES
+
+        return {
+            "types": [[k, v] for k, v in type_choices().items()],
+            "modes": DUMMY_MODES,
+            "default_mode": DEFAULT_MODE,
+            "supported": SUPPORTED_TEXT,
+        }
+
+    @app.post("/api/dummy")
+    def dummy_run(payload: dict = Body(...)):
+        """ファイルをダミー化した写しにする（元のファイルは変えない）。終わるまで待って結果を返す。"""
+        from ..dummy_copy import make_dummy_copies, parse_ranks, parse_types
+
+        files = [str(p).strip().strip('"') for p in payload.get("files") or [] if p and str(p).strip()]
+        if not files:
+            raise HTTPException(400, "ダミー化するファイルを1つ以上指定してください")
+        missing = [p for p in files if not os.path.isfile(p)]
+        if missing:
+            raise HTTPException(
+                400, "見つからない・ファイルでないものがあります（フォルダは指定できません）: " + "、".join(missing[:5])
+            )
+        types_in = payload.get("types")
+        if isinstance(types_in, list) and not types_in:
+            raise HTTPException(400, "置き換える種類を1つ以上選んでください")
+        try:
+            types = parse_types(types_in)
+            ranks = parse_ranks(payload.get("ranks"))
+        except RemedyError as e:
+            raise HTTPException(400, str(e)) from None
+        out_dir = str(payload.get("out_dir") or "").strip().strip('"') or None
+        if out_dir and not os.path.isdir(out_dir):
+            raise HTTPException(400, f"写しを置くフォルダ（{out_dir}）が見つかりません")
+        options = ScanOptions(ocr=bool(payload.get("ocr", False)), temp_dir=None)
+        book = PasswordBook(common=[p for p in payload.get("passwords") or [] if p])
+        if not dummy_lock.acquire(blocking=False):
+            raise HTTPException(409, "ほかのダミー化がまだ動いています。終わってからもう一度押してください")
+        try:
+            out = make_dummy_copies(
+                files,
+                types=types,
+                ranks=ranks,
+                mode=str(payload.get("mode") or "label"),
+                out_dir=out_dir,
+                save_map=bool(payload.get("save_map")),
+                options=options,
+                book=book,
+                timeout=DEFAULT_TIMEOUT,
+            )
+        except RemedyError as e:
+            raise HTTPException(400, str(e)) from None
+        finally:
+            dummy_lock.release()
+        results = []
+        for r in out["results"]:
+            results.append(
+                {
+                    "path": r["path"],
+                    "output": r.get("output"),
+                    "error": r.get("error"),
+                    "replaced": [
+                        [PII_TYPES.get(t, t), n]
+                        for t, n in sorted((r.get("replaced") or {}).items(), key=lambda x: -x[1])
+                    ],
+                    "swept": r.get("swept") or 0,
+                    "remaining": (r.get("remaining") or {}).get("selected", 0),
+                    "notes": r.get("notes") or [],
+                }
+            )
+        return {"results": results, "map_path": out["map_path"], "map_error": out.get("map_error")}
 
     @app.post("/api/connection/test")
     def connection_test(payload: dict = Body(...)):

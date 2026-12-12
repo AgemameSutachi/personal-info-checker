@@ -594,6 +594,83 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_dummy(args) -> int:
+    """ダミー化した写しを作る（元のファイルは変えない）。終了コード: 0=全部済んだ・1=一部で作れない・検出が残った・2=指定の誤り。"""
+    from . import dummy_copy as dc
+    from .remedy_write import DUMMY_MODES, RemedyError
+
+    if args.list_types:
+        print("選べる種類（--types にカンマ区切りで。既定は全部）:")
+        for name in dc.type_choices().values():
+            print(f"  {name}")
+        print("\nダミーの作り方（--style）:")
+        for k, label in DUMMY_MODES.items():
+            print(f"  {k:<6} {label}{'（既定）' if k == dc.DEFAULT_MODE else ''}")
+        return 0
+    if not args.files:
+        print(
+            "ダミー化するファイルを指定してください（例: dummy 顧客一覧.xlsx --types 氏名,電話番号）", file=sys.stderr
+        )
+        return 2
+    try:
+        types = dc.parse_types(args.types)
+        ranks = dc.parse_ranks(args.ranks)
+    except RemedyError as e:
+        print(e, file=sys.stderr)
+        return 2
+    missing = [p for p in args.files if not os.path.isfile(p)]
+    if missing:
+        print("見つからない・ファイルでないものがあります: " + "、".join(missing[:5]), file=sys.stderr)
+        return 2
+    if args.out_dir and not os.path.isdir(args.out_dir):
+        print(f"出力先のフォルダ（{args.out_dir}）が見つかりません", file=sys.stderr)
+        return 2
+    book = PasswordBook()
+    if args.password_file:
+        try:
+            with open(args.password_file, encoding="utf-8") as f:
+                book.common = [ln.rstrip("\r\n") for ln in f if ln.strip()]
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"パスワードの一覧（{args.password_file}）を読めませんでした（{type(e).__name__}）", file=sys.stderr)
+            return 2
+    if args.temp_dir and not os.path.isdir(args.temp_dir):
+        print(f"展開に使う一時フォルダ（{args.temp_dir}）が見つかりません", file=sys.stderr)
+        return 2
+    options = ScanOptions(ocr=bool(args.ocr), temp_dir=args.temp_dir or None)
+
+    def progress(i: int, n: int, path: str) -> None:
+        print(f"[{i}/{n}] {os.path.basename(path)} を読んでいます…", file=sys.stderr, flush=True)
+
+    try:
+        out = dc.make_dummy_copies(
+            args.files,
+            types=types,
+            ranks=ranks,
+            mode=args.style,
+            out_dir=args.out_dir,
+            save_map=args.save_map is not None,
+            map_path=args.save_map or None,
+            options=options,
+            book=book,
+            timeout=args.timeout,
+            progress=progress,
+        )
+    except RemedyError as e:
+        print(e, file=sys.stderr)
+        return 2
+    code = 0
+    for r in out["results"]:
+        print(dc.describe_result(r))
+        if r.get("error") or (r.get("remaining") or {}).get("selected"):
+            code = 1
+    if out["map_path"]:
+        print(f"\n対応表（元の値が入っています。AI などへ渡さないでください）: {out['map_path']}")
+    if out.get("map_error"):
+        print(f"\n対応表を残せませんでした: {out['map_error']}", file=sys.stderr)
+        code = 1
+    return code
+
+
 def _open_store(path: str | None) -> Store:
     """結果の保存先を開き、壊れていたときの知らせと、止まったまま「実行中」のジョブの直しを済ませる。"""
     store = Store(path)
@@ -659,7 +736,7 @@ def _alert(message: str) -> None:
         pass
 
 
-COMMANDS = ("scan", "report", "jobs", "serve")
+COMMANDS = ("scan", "report", "jobs", "serve", "dummy")
 
 
 class _VersionAction(argparse.Action):
@@ -829,6 +906,50 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-o", "--output", help="レポート（.xlsx）の出力先（既定はドキュメント）")
     r.add_argument("--csv", action="store_true")
     r.set_defaults(func=cmd_report)
+
+    d = sub.add_parser(
+        "dummy",
+        help="個人情報をダミーに置き換えた写しを作る（AI などへ渡す前に。元のファイルは変えない）",
+        description="ファイルの中の個人情報だけを「人名A」「電話番号B」のようなダミーに置き換え、同じ形式の別のファイル"
+        "「元の名前（ダミー化）.拡張子」を作る。元のファイルは変えない。",
+        epilog="例: dummy 顧客一覧.xlsx 議事録.docx --types 氏名,電話番号\n"
+        "対応: csv・tsv・txt・xlsx・xlsm・docx・pptx・PDF・SQLite・SQL のダンプ・Access・Oracle のダンプ",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    d.add_argument(
+        "files", nargs="*", help="ダミー化するファイル（複数可。同じ値はファイルをまたいで同じダミーにそろえる）"
+    )
+    d.add_argument(
+        "--types",
+        metavar="種類",
+        help="置き換える種類（例: 氏名,電話番号。既定は全部）。選べる名前は --list-types で出る",
+    )
+    d.add_argument("--ranks", metavar="確度", help="置き換える確度（例: 高,中。既定は全部＝高・中・低）")
+    d.add_argument(
+        "--style",
+        choices=["label", "same", "shape", "fixed"],
+        default="label",
+        help="ダミーの作り方（既定 label＝「人名A」の形。same＝「氏名_3f9a1c2b」の形・shape＝形を保つ・fixed＝＊＊＊）",
+    )
+    d.add_argument("--out-dir", metavar="フォルダ", help="写しを置くフォルダ（既定は元のファイルと同じフォルダ）")
+    d.add_argument(
+        "--save-map",
+        nargs="?",
+        const="",
+        metavar="CSVの置き場",
+        help="元の値とダミーの対応表を CSV に残す（既定は残さない。置き場を省くと最初の元のファイルと同じフォルダ、"
+        "フォルダを渡すとその中）。対応表には元の値が入るので、AI などへ渡さないこと",
+    )
+    d.add_argument(
+        "--password-file", metavar="ファイル", help="暗号化されたファイルのパスワードの一覧（UTF-8・1行1つ）"
+    )
+    d.add_argument("--ocr", action="store_true", help="スキャンした PDF の文字を OCR で読む（遅い）")
+    d.add_argument("--temp-dir", metavar="フォルダ", help="展開に使う一時フォルダ")
+    d.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT, metavar="秒", help="1ファイルあたりの時間制限（秒。既定 1800）"
+    )
+    d.add_argument("--list-types", action="store_true", help="選べる種類とダミーの作り方を出して終わる")
+    d.set_defaults(func=cmd_dummy)
 
     j = sub.add_parser("jobs", help="ジョブの一覧")
     j.set_defaults(func=cmd_jobs)

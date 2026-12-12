@@ -533,8 +533,14 @@ def test_rewrite_refuses_a_page_beyond_the_document(tmp_path):
 
 def test_rewrite_refuses_a_method_that_pdf_does_not_support(tmp_path):
     p = make_pdf(tmp_path / "a.pdf", LINE)
-    msg = refused(tmp_path, p, "dummy", sel_of("1ページ", (1, 0, MAIL_START, MAIL_END)))
+    msg = refused(tmp_path, p, "delete_rows", sel_of("1ページ", (1, 0, MAIL_START, MAIL_END)))
     assert "この方法は PDF に使えません" in msg
+
+
+def test_rewrite_dummy_without_maker_is_refused(tmp_path):
+    p = make_pdf(tmp_path / "a.pdf", LINE)
+    msg = refused(tmp_path, p, "dummy", sel_of("1ページ", (1, 0, MAIL_START, MAIL_END)))
+    assert "ダミーの作り方が指定されていません" in msg
 
 
 def test_rewrite_failure_to_save_keeps_the_original_and_writes_nothing(tmp_path, monkeypatch):

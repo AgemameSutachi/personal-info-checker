@@ -372,9 +372,10 @@ RE_NAME_LABEL_TIGHT = re.compile(
 # 値がよくある姓で始まり、漢字の名が続くものだけを拾う。区切りは「:」「=」だけ（空白だけの区切りは英文の途中に多い）。
 # 見出し語の直前が英数字・「_」のもの（「filename:」「company_name:」）と、英字＋空白・「_」・「-」のもの（「company name:」）は
 # 別の物の名前なので拾わない（iter_name_label_en が確かめる）
-EN_NAME_LABEL_WORDS = (
-    r"(?:(?:full|first|last|given|family|customer|client|user|contact|person|member|patient|display)[ _\-]?)?name"
+EN_NAME_LABEL_PREFIX = (
+    r"(?:full|first|last|given|family|customer|client|user|contact|person|member|patient|display)[ _\-]?"
 )
+EN_NAME_LABEL_WORDS = rf"(?:{EN_NAME_LABEL_PREFIX})?name"
 RE_NAME_LABEL_EN = re.compile(
     rf"""{EN_NAME_LABEL_WORDS}["']?\s*[:：=]\s*["']?((?:{SURNAMES})[ 　]?[一-龥々]{{1,3}})(?![一-龥々])""", re.I
 )
@@ -578,6 +579,161 @@ def iter_name_label_en(text: str):
             pos = m.end()
         else:
             pos = m.start() + 1
+
+
+# SURNAMES_KANA のヘボン式の綴り（小文字）。長音の揺れ（Sato・Satoh・Satou・Ohta・Oota）とン＋b・m・p の m（Homma）も入れる
+SURNAMES_ROMAJI = frozenset(
+    (
+        "abe akiyama ando andoh andoo andou aoki arai araki asano baba chiba endo endoh endoo endou fujihara fujii "
+        "fujimoto fujita fujiwara fukuda fukushima furukawa goto gotoh gotoo gotou hamada hara harada hasegawa "
+        "hashimoto hattori hayakawa hayashi higuchi hirai hirano hirata hirose homma honda honma hori hoshino ichikawa "
+        "igarashi iida ikeda imai inoue ishibashi ishida ishihara ishii ishikawa ito itoh itoo itou iwamoto "
+        "iwasaki iwata iwazaki kamada kamata kaneko katayama kato katoh katoo katou kawaguchi kawai kawakami kawamura "
+        "kawano kawasaki kikkawa kikuchi kikuta kimura kinoshita kitamura kobayashi kohno koike kojima komatsu kondo "
+        "kondoh kondoo kondou kono kouno koyama kubo kubota kudo kudoh kudoo kudou kumagai kumagaya kuroda maeda "
+        "maruyama masuda matsuda matsui matsumoto matsumura matsuo matsuoka matsura matsushita matsuura miura miyamoto "
+        "miyasaki miyata miyazaki mizuno mochizuki mori morimoto morita murakami murata nagai nagata naito naitoh "
+        "naitoo naitou nakada nakagawa nakajima nakamura nakanishi nakano nakashima nakata nakayama narita nishida "
+        "nishikawa nishimura nishiyama noda noguchi nomura oda ogawa ohashi ohishi ohkawa ohkubo ohnishi ohno "
+        "ohshima ohta ohtani ohtsuka ohya oishi okada okamoto okawa okazaki okubo onishi ono oohashi ooishi ookawa "
+        "ookubo oonishi oono ooshima oota ootani ootsuka ooya oshima ota otani otsuka oya oyama ozaki ozawa saiki "
+        "saito saitoh saitoo saitou sakai sakamoto sakurai sano sasaki sato satoh satoo satou sawada seki shibata "
+        "shimada shimizu shinohara sudo sudoh sudoo sudou sugahara sugawara sugimoto sugiyama suzuki taguchi takagi "
+        "takahashi takaki takano takeda takeuchi tamura tanabe tanaka taniguchi tsuchiya tsuji uchida ueda ueno wada "
+        "watabe watanabe yamada yamaguchi yamamoto yamanaka yamasaki yamashita yamauchi yamazaki yano yasuda yokota "
+        "yokoyama yoshida yoshikawa yoshimura yoshioka"
+    ).split()
+)
+# ローマ字で書いた日本の名前の綴り（ヘボン式の音節の並び。長音記号は母音1字に寄せ、「'」を除いてから比べる）。
+# 「Build」「Tests」「Motor」「Swift」のような子音で終わる・子音が続く語は外れる。「Data」「Home」のように英語にも通る語は
+# 下の _ROMAJI_NOT_NAMES で落とす
+_RE_ROMAJI_WORD = re.compile(
+    r"(?:(?:sh|ch|ts|[kgsztdnhbpmrfj]y|[kgsztdnhbpmyrwfj])?[aiueo]h?|n(?![aiueoy])|m(?=[bpm])|([kgstp])(?=\1)|t(?=ch))+"
+)
+_ROMAJI_FOLD = str.maketrans("āīūēōâîûêô", "aiueoaiueo", "'")
+# ローマ字の綴りの形に当たる英語の語・地名（二か国語の様式の「氏名 NAME IN FULL」・「宛先: Tokyo Japan」）。小文字で比べる
+_ROMAJI_NOT_NAMES = frozenset(
+    (
+        "name date data time base image home page none some make sure take same mode note size zone rate in on no "
+        "age todo file line game tone site wine fine nine mine pine safe sale tune hide ride side wide made fade "
+        "tokyo osaka kyoto japan nippon nihon yokohama nagoya sapporo fukuoka kobe shinjuku shibuya ikebukuro namba "
+        "umeda sendai hiroshima okinawa hokkaido kanagawa saitama kyushu shikoku kanto kansai tohoku "
+        "machine engine anime karaoke region domain rename message token node generate feature future database "
+        "open session usage use see we you to do"
+    ).split()
+)
+# 2語目がこの語なら地名（「Kita Ku」「Aichi Ken」「Kawasaki Shi」「Narita Kuko」）とみなす。小文字で比べる
+_RE_HONORIFIC_AFTER_ROMAJI = re.compile(r"[ 　]?(?:様|殿)")
+_ROMAJI_PLACE_TAILS = frozenset("ku shi ken to fu cho machi gun mura son kuko eki".split())
+# 見出し語の後のローマ字の氏名（「氏名: Taro Yamada」「氏名：YAMADA Taro」「Name: Yamada, Taro」「氏名: Shōhei Ōtani」）。
+# 語は頭文字だけ大文字か全部大文字。2語の間は空白か「,」（姓を先に書く形）。
+# 日本語の見出し語は区切りに空白も許し（RE_NAME_LABEL と同じ）、英語の見出し語は「:」「=」だけ（RE_NAME_LABEL_EN と同じ）
+# 後ろが語・ファイル名・アドレスの続き（「Yamada2」「Yamada.txt」「Yamada@」）なら拾わない。文末の「.」・敬称の「-san」は許す
+_ROMAJI_UP = "A-ZĀĪŪĒŌÂÎÛÊÔ"
+_ROMAJI_LOW = "a-zāīūēōâîûêô"
+_ROMAJI_WORD_SHAPE = rf"[{_ROMAJI_UP}][{_ROMAJI_LOW}]{{1,11}}(?:'[{_ROMAJI_LOW}]{{1,8}})?|[{_ROMAJI_UP}]{{2,12}}(?:'[{_ROMAJI_UP}]{{1,8}})?"
+_ROMAJI_NAME = (
+    rf"({_ROMAJI_WORD_SHAPE})(?:,[ 　]?|[ 　])({_ROMAJI_WORD_SHAPE})"
+    rf"(?![{_ROMAJI_UP}{_ROMAJI_LOW}0-9_@]|[.'](?=[A-Za-z0-9])|-(?!(?:san|sama|kun|chan|sensei|shi|dono)(?![A-Za-z0-9])))"
+)
+RE_NAME_LABEL_ROMAJI = re.compile(rf"(?:<{NAME_LABEL_WORDS}>|{NAME_LABEL_WORDS}{LABEL_SEP}){_ROMAJI_NAME}")
+# 上の式を本文の全部の位置で試すと遅い（英語のコード 1MB で 0.13 秒）ので、見出し語の手がかりの位置に固定して試す。
+# 英語の見出し語（RE_NAME_LABEL_EN と同じ語）は「name」から後ろを式で、手前の「customer 」などを別の式で見る。
+# 大文字小文字を問わないのは見出し語だけ（名前の語は頭文字が大文字のものに限る。「name: taro yamada」は設定の値に多い）
+_RE_NAME_LABEL_ROMAJI_HINT = re.compile(rf"<?{NAME_LABEL_WORDS}")
+_RE_NAME_EN_HINT = re.compile(r"[Nn][Aa][Mm][Ee]")
+_RE_NAME_EN_ROMAJI_TAIL = re.compile(rf"""(?i:name)["']?\s*[:：=]\s*["']?{_ROMAJI_NAME}""")
+_RE_EN_NAME_PREFIX_BEFORE = re.compile(rf"(?i:{EN_NAME_LABEL_PREFIX})\Z")
+_ROMAJI_LABEL_BACK = 20  # 「name」の前の「customer 」などの長さ
+# 名前の語か、その後ろに続けば会社・団体の名前（「Name: Honda Giken」「氏名: Sato Shoji Co」）とみなして拾わない語。
+# 後ろの「Company:」「Co-founder」は次の項目の見出し語・別の語なので会社の語と読まない
+_ROMAJI_ORG_WORDS = (
+    r"(?:Inc|Corp|Corporation|Co|Ltd|LLC|Company|Holdings|Group|K\.?K|Kabushiki|Kaisha|Bank|Ginko|Shoken|Hoken"
+    r"|Shoten|Shoji|Shokai|Tsusho|Kogyo|Sangyo|Seisakusho|Giken|Denki|Kensetsu|Fudosan|Zosen|Yakuhin|Seiyaku"
+    r"|Gakuen|Daigaku|Byoin|Kyokai|Kumiai|Jimusho|Zoo|Motors?)"
+)
+_RE_ROMAJI_ORG_WORD = re.compile(_ROMAJI_ORG_WORDS, re.I)
+_RE_ROMAJI_ORG_AFTER = re.compile(rf"[ 　,]*{_ROMAJI_ORG_WORDS}(?![A-Za-z:：=\-])", re.I)
+NAME_LABEL_ROMAJI_RULE = "氏名の見出し語＋ローマ字の名前"
+NAME_LABEL_EN_ROMAJI_RULE = "英語の氏名の見出し語＋ローマ字のよくある姓の名前"
+
+
+def _romaji_name_ok(text: str, m: re.Match) -> bool:
+    """2つの語がどちらもヘボン式の綴りの形で、英語の語・地名・会社の語でなく、後ろにも会社の語が続かないか。"""
+    for w in (m.group(1), m.group(2)):
+        f = w.lower().translate(_ROMAJI_FOLD)
+        if _RE_ROMAJI_WORD.fullmatch(f) is None or f in _ROMAJI_NOT_NAMES or _RE_ROMAJI_ORG_WORD.fullmatch(w):
+            return False
+    # 「Kita Ku」「Aichi Ken」「Narita Kuko」。名にもある「Ken」は、1語目がよくある姓なら名とみなす
+    # （「Yamada Ken」。「Chiba Ken」は千葉県と見分けられず拾う）
+    tail = m.group(2).lower().translate(_ROMAJI_FOLD)
+    if tail in _ROMAJI_PLACE_TAILS and not (
+        tail == "ken" and m.group(1).lower().translate(_ROMAJI_FOLD) in SURNAMES_ROMAJI
+    ):
+        return False
+    return not _RE_ROMAJI_ORG_AFTER.match(text, m.end())
+
+
+def _has_romaji_surname(m: re.Match) -> bool:
+    """2つの語のどちらかが、よくある姓の綴り（SURNAMES_ROMAJI）か。"""
+    return any(w.lower().translate(_ROMAJI_FOLD) in SURNAMES_ROMAJI for w in (m.group(1), m.group(2)))
+
+
+def _romaji_label_hits(text: str) -> list[Hit]:
+    """見出し語の後のローマ字の氏名を拾う。
+
+    どちらの語もヘボン式の綴りの形のものだけ。英語の見出し語（「name:」は設定の項目名に多い）と「宛先」（場所の宛て先
+    「宛先: Chiyoda, Chiba」にも使う）は、さらにどちらかの語がよくある姓の綴り（SURNAMES_ROMAJI）のものだけにする。
+    会社の語を含む・続くものは拾わない。式は見出し語の手がかりの位置に固定して試す（前の当たりの中の手がかりは飛ばす）。
+    """
+    hits: list[Hit] = []
+    pos = 0
+    for t in _RE_NAME_LABEL_ROMAJI_HINT.finditer(text):
+        if t.start() < pos:
+            continue
+        m = RE_NAME_LABEL_ROMAJI.match(text, t.start())
+        if m is None or not _romaji_name_ok(text, m):
+            continue
+        # 「宛先」の後ろの「,」で区切った2語は英語の書き方の住所（「Chiyoda, Chiba」。Chiba は姓にもある）。
+        # 後ろに「様」「殿」が続けば人の宛名なので、この条件はかけない
+        if (
+            "宛先" in t.group(0)
+            and (not _has_romaji_surname(m) or "," in text[m.end(1) : m.start(2)])
+            and not _RE_HONORIFIC_AFTER_ROMAJI.match(text, m.end())
+        ):
+            continue
+        pos = m.end()
+        h = Hit("name", Confidence.MEDIUM, text[m.start(1) : m.end(2)], m.start(1), m.end(2), NAME_LABEL_ROMAJI_RULE)
+        # 「ファイルの名前: Kokoro Monogatari」のような物の名前の項目は 低（漢字・仮名の名前と同じ扱い）
+        if _RE_THING_LABEL_BEFORE.search(text, max(0, m.start() - 20), m.start(1)):
+            h.confidence, h.rule = Confidence.LOW, h.rule + NAME_LABEL_THING_NOTE
+        hits.append(h)
+    pos = 0
+    for t in _RE_NAME_EN_HINT.finditer(text):
+        i = t.start()
+        if i < pos:
+            continue
+        m = _RE_NAME_EN_ROMAJI_TAIL.match(text, i)
+        if m is None:
+            continue
+        # 見出し語の始まりは、「name」の手前の「customer 」などがあればその頭、無ければ「name」の頭
+        # （iter_name_label_en が式を左から探して _en_label_start_ok で確かめるのと同じ順に試す）
+        p = _RE_EN_NAME_PREFIX_BEFORE.search(text, max(pos, i - _ROMAJI_LABEL_BACK), i)
+        if not ((p is not None and _en_label_start_ok(text, p.start())) or _en_label_start_ok(text, i)):
+            continue
+        if _romaji_name_ok(text, m) and _has_romaji_surname(m):
+            hits.append(
+                Hit(
+                    "name",
+                    Confidence.MEDIUM,
+                    text[m.start(1) : m.end(2)],
+                    m.start(1),
+                    m.end(2),
+                    NAME_LABEL_EN_ROMAJI_RULE,
+                )
+            )
+            pos = m.end()
+    return hits
 
 
 SENSITIVE_WORDS = r"(?:病名|病歴|既往歴|診断名|傷病名|障害等級|障害者手帳|犯罪歴|前科|信仰|宗教|信条|本籍)"
@@ -1881,6 +2037,10 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         kana_hits = _kana_name_hits(text) + _spaced_honorific_hits(text)
         if kana_hits:
             hits = _dedupe(hits + kana_hits)
+    # ローマ字の氏名も Rust 版の式に無いので、両方の経路の後で足す
+    romaji_hits = _romaji_label_hits(text)
+    if romaji_hits:
+        hits = _dedupe(hits + romaji_hits)
     hits = _address_spaced_hits(text, header, hits)
     if hits:
         hits = _drop_false_shapes(text, _drop_inside_hash(text, hits))
@@ -2978,7 +3138,7 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
                     # 値の字数の上限（8字）で切れて、後ろに仮名・漢字が続く（「氏名：突然送られてくるメールは…」の文）。
                     # 空白の後の語まで取り込んだ値（「氏名：山田太郎 新宿駅前のマンション」）は、切れたのが後ろの語なので下げない
                     h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_LABEL_CUT_NOTE)
-        elif h.rule == NAME_LABEL_EN_RULE:
+        elif h.rule in (NAME_LABEL_EN_RULE, NAME_LABEL_EN_ROMAJI_RULE, NAME_LABEL_ROMAJI_RULE):
             # 姓で始まる地名・会社・部署（「name: 石川県」「name: 山田電機」「name: 山田 営業部」）
             if _RE_NAME_EN_ORG_TAIL.search(h.value):
                 continue

@@ -594,6 +594,77 @@ def test_kana_name_honorific_not_found(text):
 @pytest.mark.parametrize(
     "text, value, conf",
     [
+        ("氏名: Taro Yamada", "Taro Yamada", "MEDIUM"),
+        ("氏名：YAMADA Taro", "YAMADA Taro", "MEDIUM"),  # 姓を全部大文字で先に書く形
+        ("氏名 Kenji Miyazawa", "Kenji Miyazawa", "MEDIUM"),  # 日本語の見出し語なら姓の一覧に無い姓も拾う
+        ("<氏名>Hanako Suzuki</氏名>", "Hanako Suzuki", "MEDIUM"),
+        ("宛名 Taro Yamada 様", "Taro Yamada", "MEDIUM"),
+        ("Name: Taro Yamada", "Taro Yamada", "MEDIUM"),
+        ('"name": "Ichiro Satoh"', "Ichiro Satoh", "MEDIUM"),  # 長音を h で書いた姓
+        ("Customer name = TANAKA Ichiro", "TANAKA Ichiro", "MEDIUM"),
+        ("Name: Taro Ohta.", "Taro Ohta", "MEDIUM"),  # 文末の「.」
+        ("氏名: Taro Yamada-san", "Taro Yamada", "MEDIUM"),  # 敬称の「-san」
+        ('name = "Taro Yamada"', "Taro Yamada", "MEDIUM"),
+        ("Name: YAMADA, Taro", "YAMADA, Taro", "MEDIUM"),  # 姓を先に書いて「,」で区切る形
+        ("氏名: Yamada, Taro", "Yamada, Taro", "MEDIUM"),
+        ("Name: Taro Yamada, Company: Acme", "Taro Yamada", "MEDIUM"),  # 次の項目の見出し語は会社の語と読まない
+        ("Name: Taro Yamada, Co-founder", "Taro Yamada", "MEDIUM"),
+        ("氏名: Shōhei Ōtani", "Shōhei Ōtani", "MEDIUM"),  # 長音記号の綴り
+        ("Name: Taro Satō", "Taro Satō", "MEDIUM"),
+        ("氏名: Shin'ichi Abe", "Shin'ichi Abe", "MEDIUM"),
+        ("氏名: Jun'ichirō Tanizaki", "Jun'ichirō Tanizaki", "MEDIUM"),
+        ("宛先: Taro Yamada", "Taro Yamada", "MEDIUM"),  # 「宛先」でも、よくある姓の綴りがあれば拾う
+        ("宛先: Ishizuka Haruka 様", "Ishizuka Haruka", "MEDIUM"),  # 敬称が続けば姓の一覧に無くても拾う
+        ("氏名: YAMADA Ken", "YAMADA Ken", "MEDIUM"),  # 1語目が姓なら2語目の「Ken」を地名の語尾と読まない
+        ("氏名: Tanaka An", "Tanaka An", "MEDIUM"),
+        ('User(name="Taro Yamada")', "Taro Yamada", "LOW"),  # 関数の引数（漢字の名前と同じ扱い）
+        ("ファイルの名前: Kokoro Monogatari", "Kokoro Monogatari", "LOW"),  # 物の名前の項目
+    ],
+)
+def test_romaji_name_after_label(text, value, conf):
+    """見出し語の後のローマ字の氏名を拾う（Rust 版の式に無いので両方の経路の後で足す）。"""
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name) for h in hits] == [(value, conf)]
+    assert t[hits[0].start : hits[0].end] == value
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "name: Build Release",  # 子音で終わる語はローマ字の綴りでない
+        "name: Run Tests",
+        "Name: Make Sure",  # 英語の見出し語は、どちらかがよくある姓の綴りのものだけ
+        "name: Honda Motor",
+        "name: Honda Giken",  # 会社の語を含む
+        "name: Kubota Motors",
+        "氏名: Sato Shoji Co",  # 後ろに会社の語が続く
+        "filename: Taro Yamada",  # 別の物の名前の見出し語
+        "company name: Taro Yamada",
+        "name: taro yamada",  # 小文字だけの語は設定の値に多い
+        "氏名: Taro Yamada.txt",  # ファイル名の続き
+        "氏名: John Smith",  # ヘボン式の綴りでない名前は拾わない（割り切り）
+        "氏名 NAME IN FULL",  # 二か国語の様式の英語の見出し
+        "氏名 NAME AGE",
+        "担当 NO DATA",
+        "名前: Base Image",
+        "宛先: Tokyo Japan",  # 地名
+        "宛先: Chiyoda, Chiba",  # 「宛先」は場所にも使うので、よくある姓の綴りが無ければ拾わない
+        "宛先: Kumamoto, Kyushu",
+        "担当: Kita Ku",  # 2語目が地名の語尾
+        "宛先 Narita Kuko",
+        "名前 Machine Region",
+        "Name: Tanaka Kensetsu",  # 会社・学校の語
+        "Name: Sato Gakuen",
+    ],
+)
+def test_romaji_name_after_label_not_found(text):
+    assert "name" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "text, value, conf",
+    [
         ("山田太郎 様", "山田太郎 様", "MEDIUM"),
         ("山田太郎　殿", "山田太郎 殿", "MEDIUM"),  # 全角の空白は normalize で半角になる
         ("山田 太郎 様", "山田 太郎 様", "MEDIUM"),  # 姓と名の間の空白と敬称の前の空白の両方

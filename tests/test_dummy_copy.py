@@ -373,6 +373,22 @@ def test_sweep_respects_digit_and_kanji_boundaries(tmp_path):
     assert "田中一郎の件" in text and "人名A の件" not in text and "と人名Aの件" in text
 
 
+def test_sweep_email_matches_kuten_and_dot():
+    """句点で打ったメールを先に覚えても、「.」で書いた同じアドレス（mailto など）を置き換える。逆も同じ。"""
+    for first, other in (
+        ("taro@example。co。jp", "taro@example.co.jp"),
+        ("taro@example.co.jp", "taro@example。co。jp"),
+    ):
+        m = DummyMaker("label")
+        m.make("email", first)
+        out, n = dc.replace_known(f'<Relationship Target="mailto:{other}"/>', m)
+        assert n == 1 and other not in out, (first, other)
+    # 前後が英数字の所には今までどおり当てない
+    m = DummyMaker("label")
+    m.make("email", "taro@example。co。jp")
+    assert dc.replace_known("xtaro@example.co.jpx", m)[1] == 0
+
+
 def test_sweep_kana_name_respects_kana_boundaries(tmp_path):
     """かなだけの氏名は、前後が同じ種類のかなの所（普通の語の中）に当てない。後ろの敬称の語には当てる。"""
     p = tmp_path / "k.txt"

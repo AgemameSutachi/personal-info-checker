@@ -184,6 +184,15 @@ _RE_AT_WORD_HINT = re.compile(rf"{_AT_OPEN}{_AT_SP}(?:{_AT_WORDS}){_AT_SP}{_AT_C
 _RE_AT_WORD_SEP = re.compile(_AT_WORD_SEP, re.I)
 _RE_AT_WORD_PLAIN = re.compile(rf"{_AT_WORD_SEP}|{_DOT_WORD_SEP}", re.I)
 EMAIL_AT_WORD_RULE = "メールアドレスの形（@ を (at) などに書き換えたもの）"
+# ドメインの「.」を句点「。」で打ったアドレス「taro@example。co。jp」（日本語入力のまま打った宛先）。全角の「．」・半角の「｡」は
+# NFKC で「.」「。」に寄せてある。「。」を1つ以上含むものだけ使う（含まないものは RE_EMAIL が拾う）。Rust 版には無く、
+# _detect_plain で両方の経路の後に足す。ドメインのラベルは 10 個まで（「a@bb。bb。…」が長いと切り詰めが2乗の時間になるため）
+RE_EMAIL_KUTEN = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:[.。][A-Za-z0-9\-]{1,63}){0,8}[.。][A-Za-z]{2,24}(?![A-Za-z])"
+)
+# 本文に「@ドメインの字…。英字」が無ければ上の式を通さない
+_RE_EMAIL_KUTEN_HINT = re.compile(r"@[A-Za-z0-9\-.]{1,253}。[A-Za-z]")
+EMAIL_KUTEN_RULE = "メールアドレスの形（「.」を「。」で打ったもの）"
 RE_POSTAL_MARK = re.compile(rf"〒\s?[0-9]{{3}}{H}?[0-9]{{4}}{NOT_DIGIT_AFTER}")
 # 「郵便番号 100-0005」（〒の印の代わりに語で書く）。値は7桁の部分
 RE_POSTAL_LABEL = re.compile(rf"郵便番号[\s:：]{{0,3}}([0-9]{{3}}{H}?[0-9]{{4}}){NOT_DIGIT_AFTER}")
@@ -2134,6 +2143,17 @@ def _detect_plain(text: str, header: str | None) -> list[Hit]:
         at_hits = _email_at_word_hits(text)
         if at_hits:  # 列見出しが「メール」の値と重なれば1件にまとめる
             hits = _dedupe(hits + at_hits)
+    if _RE_EMAIL_KUTEN_HINT.search(text):
+        kuten_hits = _email_kuten_hits(text)
+        if kuten_hits:
+            # 「taro@example.co。jp」で RE_EMAIL が拾った頭の「taro@example.co」は、句点の形の検出の中に収まるので外す
+            # （「taro@example.co.jp。TEL」のような文の区切りの後の語は _email_kuten_trim が外すので、正しい値は残る）
+            hits = [
+                h
+                for h in hits
+                if not (h.pii_type == "email" and any(k.start <= h.start and h.end <= k.end for k in kuten_hits))
+            ]
+            hits = _dedupe(hits + kuten_hits)
     if "記号" in text:
         # 口座・電話など別の種類の検出と重なる値は、その種類の値とみなして足さない（同じ値を二重に数えない）
         split_hits = _insurance_split_hits(text)
@@ -2419,6 +2439,75 @@ def _email_at_word_hits(text: str) -> list[Hit]:
         conf = Confidence.LOW if ROLE_EMAIL.match(plain) else Confidence.MEDIUM
         hits.append(Hit("email", conf, m.group(0), m.start(), m.end(), EMAIL_AT_WORD_RULE))
     return hits
+
+
+def _email_kuten_hits(text: str) -> list[Hit]:
+    """ドメインの「.」を「。」で打ったアドレスの検出（RE_EMAIL_KUTEN）。「。」を「.」に戻してドメインを確かめたものだけ。"""
+    hits = []
+    pos = 0
+    # finditer でなく search の繰り返しにする: 切り詰めて外した「。語」の続きにある次のアドレス
+    # （「taro@gmail。com。hanako@gmail。com」の hanako@…）を、外した所の先から探し直すため
+    while m := RE_EMAIL_KUTEN.search(text, pos):
+        value = _email_kuten_trim(m.group(0), text[m.end() : m.end() + 2])
+        if value is None:
+            pos = m.start() + m.group(0).index("@") + 1  # この @ は済み。1つの @ は1回だけ扱う
+            continue
+        pos = m.start() + len(value)
+        plain = value.replace("。", ".")
+        conf = Confidence.LOW if ROLE_EMAIL.match(plain) else Confidence.MEDIUM
+        hits.append(Hit("email", conf, value, m.start(), m.start() + len(value), EMAIL_KUTEN_RULE))
+    return hits
+
+
+# 句点の前で終わってよいドメインの最後のラベルのうち、まだ続きがある2段目のもの（「example.co。jp」の co）
+_KUTEN_SECOND_LEVEL = frozenset("co ne or ac go ed lg gr ad".split())
+# 後ろが国の2文字のときだけ続きとみる2段目（「example。com。au」「example。org。uk」）
+_KUTEN_SECOND_LEVEL_CC = frozenset("com net org gov edu".split())
+
+
+def _email_kuten_trim(value: str, after: str = "") -> str | None:
+    """RE_EMAIL_KUTEN の値から、末尾の「。語」のうち文の区切りの後の語を1つずつ外す。「。」が残らなければ None。
+
+    after は本文で値のすぐ後ろに続く字（2字あれば足りる）。
+
+    外す「。語」: 頭文字だけ大文字の語（「。Thanks」「。Today」）・手前のドメインと大文字小文字の揃い方が違う語
+    （「example.co.jp。TEL」）・「。」の手前がそれだけで終わったアドレスのもの（「taro@example.com。info」。
+    手前の最後のラベルが co・ne などの2段目なら続きとみる）・つないだドメインが実在しうる形にならないもの。
+    「。」の残らない値は RE_EMAIL の検出に任せる（「taro@example.co.jp。TEL」は「taro@example.co.jp」のまま）。
+    """
+    original = value
+    while "。" in value:
+        i = max(value.rfind("。"), value.rfind("."))
+        if value[i] == ".":
+            # 最後の区切りが「.」なら外さずに確かめるだけ（「taro@example。co.jp」）
+            return value if _email_domain_plausible(value.replace("。", ".")) else None
+        head, last = value[:i], value[i + 1 :]
+        head_plain = head.replace("。", ".")
+        letters = "".join(c for c in head_plain.rpartition("@")[2] if c.isalpha())
+        cut = (
+            (last[:1].isupper() and not last.isupper())
+            or (letters.islower() and not last.islower())
+            or (letters.isupper() and not last.isupper())
+            or (
+                "." in head_plain.rpartition("@")[2]
+                and head_plain.rpartition(".")[2].lower() not in _KUTEN_SECOND_LEVEL
+                and not (
+                    # 手前も「。」で区切ったもの（「example.com。in the」の英語まで伸ばさない）
+                    head[max(head.rfind("。"), head.rfind(".")) :][:1] == "。"
+                    and head_plain.rpartition(".")[2].lower() in _KUTEN_SECOND_LEVEL_CC
+                    and len(last) == 2
+                    and last.isalpha()
+                    # 後ろに空白と英字が続くなら英文の語（「example。com。in the office」の in）
+                    and not (value == original and re.match(r"\s[A-Za-z]", after))
+                )
+                and _email_domain_plausible(head_plain)
+            )
+            or not _email_domain_plausible(value.replace("。", "."))
+        )
+        if not cut:
+            return value
+        value = head
+    return None
 
 
 def _address_spaced_hits(text: str, header: str | None, hits: list[Hit]) -> list[Hit]:
@@ -3125,8 +3214,8 @@ def _drop_false_shapes(text: str, hits: list[Hit]) -> list[Hit]:
             if _RE_NAME_EN_ORG_TAIL_WEAK.search(h.value):
                 h = replace(h, confidence=Confidence.LOW, rule=h.rule + NAME_EN_ORG_TAIL_NOTE)
         elif h.pii_type == "email":
-            if h.rule == EMAIL_AT_WORD_RULE:
-                pass  # ドメインは _email_at_word_hits で @ と . に戻して確かめてある
+            if h.rule in (EMAIL_AT_WORD_RULE, EMAIL_KUTEN_RULE):
+                pass  # ドメインは _email_at_word_hits・_email_kuten_hits で @ と . に戻して確かめてある
             elif not _email_domain_plausible(h.value):
                 h = _email_trim_tail(h)
                 if h is None:

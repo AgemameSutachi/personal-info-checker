@@ -2503,3 +2503,62 @@ def test_kanji_number_mask():
 def test_kanji_number_in_header_column(header, value, expected):
     """表の列見出しが電話・郵便番号の列でも、漢数字の番号を算用数字と同じに扱う。"""
     assert types_of(value, header) == expected
+
+
+@pytest.mark.parametrize(
+    "text, value, rule",
+    [
+        ("〒100 - 0001 東京都千代田区", "〒100 - 0001", "〒＋7桁（空白つき）"),
+        ("〒100 0001", "〒100 0001", "〒＋7桁（空白つき）"),
+        ("〒100\t0001", "〒100\t0001", "〒＋7桁（空白つき）"),
+        ("〒１００　０００１", "〒100 0001", "〒＋7桁（空白つき）"),  # 全角の数字・空白は半角になる
+        ("〒100 -0001", "〒100 -0001", "〒＋7桁（空白つき）"),
+        ("〒100- 0001", "〒100- 0001", "〒＋7桁（空白つき）"),
+        ("〒  100-0001", "〒  100-0001", "〒＋7桁（空白つき）"),  # 〒の後の空白が2つ
+        ("〒一〇〇 〇〇〇一", "〒一〇〇 〇〇〇一", "〒＋漢数字の7桁（空白つき）"),
+        ("〒一〇〇 ー 〇〇〇一", "〒一〇〇 ー 〇〇〇一", "〒＋漢数字の7桁（空白つき）"),
+        # 空白の無い形は今までどおり既存の規則で1件
+        ("〒 100-0001", "〒 100-0001", "〒＋7桁"),
+        ("〒100-0001", "〒100-0001", "〒＋7桁"),
+        ("〒一〇〇-〇〇〇一", "〒一〇〇-〇〇〇一", "〒＋漢数字の7桁"),
+    ],
+)
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_postal_mark_spaced(monkeypatch, text, value, rule, use_rust):
+    """「〒」の後の郵便番号で、区切りの前後や「〒」の後に空白を入れた形も拾う（両方の経路の後で足す）。"""
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "postal_code"]
+    assert [(h.value, h.confidence.name, h.rule) for h in hits] == [(value, "MEDIUM", rule)]
+    assert t[hits[0].start : hits[0].end] == value
+    assert mask_value("postal_code", value).endswith("****")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "〒100 00012",  # 桁が多い
+        "〒1000 0001",
+        "〒100\n0001",  # 改行をまたぐ
+        "〒100    0001",  # 空白が4つ
+        "〒〇〇〇 〇〇〇〇",  # 書式の見本
+        "100 0001",  # 〒が無い
+    ],
+)
+def test_postal_mark_spaced_not_found(text):
+    assert "postal_code" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "header, value",
+    [("住所", "〒100 - 0001"), ("郵便番号", "〒100 0001"), ("住所", "〒一〇〇 〇〇〇一")],
+)
+def test_postal_mark_spaced_in_header_column(header, value):
+    """列見出しのある表のセルでも、空白を入れた郵便番号は1件だけ拾う。"""
+    assert types_of(value, header) == {"postal_code": "medium"}

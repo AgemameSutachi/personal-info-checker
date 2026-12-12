@@ -131,6 +131,7 @@ async function loadInfo() {
 function enableDesktop() {
   state.desktop = true;
   $("#btn-pick").classList.remove("hidden");
+  $("#btn-dm-pick").classList.remove("hidden");
   $("#root-help-web").classList.add("hidden");
 }
 // アプリ版: pywebview の口は読み込みの少し後に用意されるので、準備ができたら機能を出す
@@ -154,6 +155,7 @@ async function loadJobs() {
 
 function showView(name) {
   $("#view-new").classList.toggle("hidden", name !== "new");
+  $("#view-dummy").classList.toggle("hidden", name !== "dummy");
   $("#view-job").classList.toggle("hidden", name !== "job");
   $("#view-report").classList.toggle("hidden", name !== "report");
 }
@@ -358,6 +360,127 @@ $("#btn-pick").addEventListener("click", async () => {
     $("#roots").value = (cur ? cur + "\n" : "") + folders.join("\n");
   }
 });
+
+// ---------------------------------------------------------------- ダミー化した写し
+let dummyOptions = null;
+
+async function openDummyView() {
+  state.jobId = null;
+  state.job = null;
+  history.replaceState(null, "", location.pathname);
+  clearTimeout(state.timer);
+  showView("dummy");
+  loadJobs();
+  if (!dummyOptions) {
+    try {
+      dummyOptions = await api("/api/dummy/options");
+    } catch (e) {
+      setDummyMsg(`選びを読み込めませんでした: ${e.message}`, "error");
+      return;
+    }
+    $("#dm-supported").textContent = dummyOptions.supported;
+    $("#dm-types").innerHTML = dummyOptions.types.map(([k, label]) =>
+      `<label class="inline-check"><input type="checkbox" name="dm-type" value="${esc(k)}"> ${esc(label)}</label>`).join("");
+    // 既定の作り方を先頭に並べる（対処の画面と同じ並びの表を使うが、写しの既定は「人名A」の形）
+    const modes = Object.entries(dummyOptions.modes).sort(([a], [b]) => (b === dummyOptions.default_mode) - (a === dummyOptions.default_mode));
+    $("#dm-modes").innerHTML = modes.map(([k, label]) =>
+      `<label class="check"><input type="radio" name="dm-mode" value="${esc(k)}"${k === dummyOptions.default_mode ? " checked" : ""}> ${esc(label)}</label>`).join("");
+    document.querySelectorAll('input[name="dm-mode"]').forEach((r) => r.addEventListener("change", syncDummyMap));
+  }
+  syncDummyMap();
+  $("#dm-files").focus();
+}
+
+function setDummyMsg(text, kind) {
+  const m = $("#dm-msg");
+  m.textContent = text;
+  m.className = "msg" + (kind ? " " + kind : "");
+}
+
+// 対応表は「人名A」の形のときだけ残せる（ほかの作り方は記号と元の値が1対1にならない）
+function syncDummyMap() {
+  const mode = (document.querySelector('input[name="dm-mode"]:checked') || {}).value;
+  const box = $("#dm-save-map");
+  box.disabled = mode !== "label";
+  if (box.disabled) box.checked = false;
+}
+
+$("#btn-dummy").addEventListener("click", openDummyView);
+
+document.querySelectorAll('input[name="dm-scope"]').forEach((r) => r.addEventListener("change", () => {
+  $("#dm-types").classList.toggle("hidden", document.querySelector('input[name="dm-scope"]:checked').value !== "pick");
+}));
+
+$("#btn-dm-pick").addEventListener("click", async () => {
+  if (!window.pywebview) return;
+  const files = await window.pywebview.api.pick_files();
+  if (files && files.length) {
+    const cur = $("#dm-files").value.trim();
+    $("#dm-files").value = (cur ? cur + "\n" : "") + files.join("\n");
+  }
+});
+
+$("#form-dummy").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const files = $("#dm-files").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!files.length) { setDummyMsg("ダミー化するファイルを入れてください", "error"); $("#dm-files").focus(); return; }
+  const pick = document.querySelector('input[name="dm-scope"]:checked').value === "pick";
+  const types = pick ? [...document.querySelectorAll('input[name="dm-type"]:checked')].map((c) => c.value) : null;
+  if (pick && !types.length) { setDummyMsg("置き換える種類を1つ以上選んでください", "error"); return; }
+  const ranks = [...document.querySelectorAll('input[name="dm-rank"]:checked')].map((c) => Number(c.value));
+  if (!ranks.length) { setDummyMsg("置き換える確度を1つ以上選んでください", "error"); return; }
+  const body = {
+    files,
+    types,
+    ranks: ranks.length === 3 ? null : ranks,
+    mode: (document.querySelector('input[name="dm-mode"]:checked') || {}).value || "label",
+    save_map: $("#dm-save-map").checked,
+    out_dir: $("#dm-out").value.trim(),
+    ocr: $("#dm-ocr").checked,
+    passwords: $("#dm-passwords").value.split(/\r?\n/).filter((s) => s.trim()),
+  };
+  const btn = $("#btn-dm-run");
+  btn.disabled = true;
+  $("#dm-result").classList.add("hidden");
+  setDummyMsg(`${files.length} 個のファイルを読んで、写しを作っています…（大きなファイルは数分かかります）`, "");
+  try {
+    const r = await api("/api/dummy", { method: "POST", body: JSON.stringify(body) });
+    setDummyMsg("", "");
+    renderDummyResult(r);
+  } catch (e) {
+    setDummyMsg(e.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function renderDummyResult(r) {
+  const made = r.results.filter((x) => x.output).length;
+  const failed = r.results.filter((x) => x.error).length;
+  const rows = r.results.map((x) => {
+    const name = esc(x.path.split(/[\\/]/).pop());
+    if (x.error) return `<li class="dm-err"><strong>${name}</strong>: 作れませんでした — ${esc(x.error)}</li>`;
+    if (!x.output) return `<li class="dm-none"><strong>${name}</strong>: 選んだ種類・確度の個人情報は見つかりませんでした（写しは作っていません。拾えない書き方もあるので、渡す前に元のファイルを開いて確かめてください）</li>`;
+    const counts = x.replaced.map(([label, n]) => `${esc(label)} ${fmtNum(n)} 件`);
+    if (x.swept) counts.push(`見つけた値のほかの出現 ${fmtNum(x.swept)} 件`);
+    const left = x.remaining ? `<div class="dm-warn">選んだ種類の検出が写しに ${fmtNum(x.remaining)} 件残っています。渡す前に写しを開いて確かめてください</div>` : "";
+    const notes = (x.notes || []).map((n) => `<div class="help">${esc(n)}</div>`).join("");
+    const open = state.desktop ? ` <button type="button" class="dm-reveal">場所を開く</button>` : "";
+    return `<li class="dm-ok" data-path="${esc(x.output)}"><strong>${name}</strong> → <code>${esc(x.output)}</code>${open}<div class="help">置き換え: ${counts.join("・")}</div>${left}${notes}</li>`;
+  }).join("");
+  const map = r.map_path
+    ? `<p class="dm-warn">対応表を残しました: <code>${esc(r.map_path)}</code><br>元の値が入っています。AI などへ渡さないでください。</p>`
+    : (r.map_error ? `<p class="dm-warn">対応表を残せませんでした: ${esc(r.map_error)}</p>` : "");
+  const head = `写しを ${fmtNum(made)} 個作りました` + (failed ? `（${fmtNum(failed)} 個は作れませんでした）` : "");
+  const box = $("#dm-result");
+  box.innerHTML = `<h3>${head}</h3><ul class="dm-list">${rows}</ul>${map}
+    <p class="help">検出の規則に当たらない書き方の個人情報（文の中の名前だけ・番地の無い住所など）は残ることがあります。渡す前に写しを開いて確かめてください。</p>`;
+  box.classList.remove("hidden");
+  box.querySelectorAll(".dm-reveal").forEach((b) => b.addEventListener("click", async () => {
+    const res = await window.pywebview.api.reveal(b.closest("li").dataset.path);
+    if (res && res.error) setDummyMsg(res.error, "error");
+  }));
+}
 
 $("#opt-ocr").addEventListener("change", () => {
   $("#ocr-warn").classList.toggle("hidden", $("#opt-ocr").checked);

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pii_checker import desktop  # noqa: E402
 from pii_checker.desktop import DesktopApi  # noqa: E402
 
-EXPOSED = {"pick_folder", "reveal", "save_report"}
+EXPOSED = {"pick_folder", "pick_files", "reveal", "save_report"}
 
 
 def test_js_api_exposes_only_methods():

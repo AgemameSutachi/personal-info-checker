@@ -1,4 +1,7 @@
-"""PDF の対処（黒塗り・ページの削除）。PyMuPDF を使う。
+"""PDF の対処（黒塗り・ダミー化・ページの削除）。PyMuPDF を使う。
+
+ダミー化は黒塗りと同じ手順で文字を取り除き、白で塗った所へダミーの文字列（「人名A」など）を書き込む。
+書き込んだ文字は元の行とは別の文字の塊になるので、文字を抜き出すと元の行の後ろに並ぶことがある。
 
 決まり:
 - 黒塗りは、見た目だけ隠す注釈では済ませない。検出した値の文字の矩形に塗りつぶしの注釈（redact）を付け、apply_redactions で
@@ -21,6 +24,7 @@ from .remedy_write import RemedyError, Selection, _orig_bounds
 
 RE_PAGE_SHEET = re.compile(r"^(\d+)ページ(（OCR）)?$")
 BLACK = (0, 0, 0)
+WHITE = (1, 1, 1)
 
 
 def parse_targets(sel: Selection) -> dict[int, dict[str, list]]:
@@ -92,10 +96,32 @@ def shrunk(fitz, rect, n_chars: int):
 class PageTargets:
     """1ページの黒塗りの対象（矩形と、消す値）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, maker=None) -> None:
         self.rects: list = []
         self.values: dict[str, int] = {}  # 正規化した値 → 文字の層で消す件数（消えたかの確かめに使う）
         self.ocr = False  # 画像の画素も塗りつぶすか
+        # ダミー化のとき: 消した所へ書き込む（矩形, ダミーの文字列）。maker が無ければ黒塗り
+        self.maker = maker
+        self.labels: list[tuple] = []
+
+    @property
+    def fill(self) -> tuple:
+        return WHITE if self.maker is not None else BLACK
+
+    def add_label(self, rect, pii_type: str, value: str) -> None:
+        if self.maker is not None:
+            self.labels.append((rect, self.maker.make(pii_type, value)))
+
+
+def write_labels(fitz, page, labels: list[tuple]) -> None:
+    """白で消した所へ、ダミーの文字列を書き込む（矩形の幅と高さに収まる大きさ。日本語は PyMuPDF 内蔵の字形）。"""
+    if not labels:
+        return
+    font = fitz.Font("japan")
+    for rect, text in labels:
+        width1 = font.text_length(text, fontsize=1) or 1.0
+        size = max(2.0, min(rect.height * 0.85, rect.width / width1))
+        page.insert_text((rect.x0, rect.y1 - rect.height * 0.2), text, fontname="japan", fontsize=size, color=BLACK)
 
 
 def text_values(page, targets: list) -> tuple[list[tuple[int, int, str, str]], str, list | None]:
@@ -119,25 +145,26 @@ def redact_text_layer(fitz, page, targets: list, page_targets: PageTargets) -> i
     """文字の層の対象に塗りつぶしの注釈を付ける。付けた矩形の数を返す。"""
     spans, text, boxes = text_values(page, targets)
     n = 0
-    for a, b, value, _t in spans:
+    for a, b, value, pii_type in spans:
         page_targets.values[value] = page_targets.values.get(value, 0) + 1
-        rects = []
+        rects = []  # （塗る矩形, 文字の箱そのものの矩形＝ダミーを書き込む所）
         if boxes is not None:
             valid = [fitz.Rect(bx) for bx in boxes[a:b] if bx is not None]
             if valid:
                 rect = valid[0]
                 for r in valid[1:]:
                     rect |= r
-                rects = [shrunk(fitz, rect, len(valid))]
+                rects = [(shrunk(fitz, rect, len(valid)), rect)]
         if not rects:
             # 文字の箱を取れないときは、ページの検索で場所を探す（同じ文字は全部塗る）
             found = page.search_for(text[a:b]) or page.search_for(value)
-            rects = [shrunk(fitz, r, max(1, b - a)) for r in found]
+            rects = [(shrunk(fitz, r, max(1, b - a)), r) for r in found]
         if not rects:
             raise RemedyError("黒塗りする場所を特定できませんでした（元のファイルは変えていません）")
-        for r in rects:
-            page.add_redact_annot(r, fill=BLACK)
+        for r, full in rects:
+            page.add_redact_annot(r, fill=page_targets.fill)
             page_targets.rects.append(r)
+            page_targets.add_label(full, pii_type, value)
             n += 1
     return n
 
@@ -162,7 +189,7 @@ def redact_ocr_lines(fitz, page, targets: list, page_targets: PageTargets) -> in
     lines = ocr.ocr_pil_image_lines(img)
     to_page = 72.0 / OCR_DPI
     n = 0
-    for line_no, start, end, _t in targets:
+    for line_no, start, end, pii_type in targets:
         if not 1 <= line_no <= len(lines):
             raise RemedyError(
                 "OCR の行の位置が検査と食い違います（読み取りの結果が変わりました。検査し直してください）"
@@ -182,8 +209,9 @@ def redact_ocr_lines(fitz, page, targets: list, page_targets: PageTargets) -> in
             (max(c[1] for c in chars) + pad) * to_page,
             (line["bottom"] + height * 0.05) * to_page,
         )
-        page.add_redact_annot(rect, fill=BLACK)
+        page.add_redact_annot(rect, fill=page_targets.fill)
         page_targets.rects.append(rect)
+        page_targets.add_label(rect, pii_type, detectors.normalize(line["text"][rng[0] : rng[1]]))
         page_targets.ocr = True
         n += 1
     return n
@@ -378,7 +406,7 @@ def _pdf_string(raw: str) -> str:
 
 
 def rewrite_pdf_file(src: str, dst: str, method: str, sel: Selection, maker, passwords=None) -> dict:
-    """PDF の黒塗り（redact）・ページの削除（delete_pages）。結果を dst へ書く。元の src には書かない。"""
+    """PDF の黒塗り（redact）・ダミー化（dummy）・ページの削除（delete_pages）。結果を dst へ書く。元の src には書かない。"""
     import pymupdf as fitz
 
     targets = parse_targets(sel)
@@ -411,13 +439,16 @@ def rewrite_pdf_file(src: str, dst: str, method: str, sel: Selection, maker, pas
                 values.update(v for _a, _b, v, _t in spans)
             doc.delete_pages([no - 1 for no in sorted(targets)])
             stats["pages_removed"] = len(targets)
-        elif method == "redact":
+        elif method in ("redact", "dummy"):
+            # ダミー化は、黒塗りと同じく文字を取り除いたうえで、白で塗った所へダミーの文字列を書き込む
+            if method == "dummy" and maker is None:
+                raise RemedyError("ダミーの作り方が指定されていません")
             image_mode = getattr(fitz, "PDF_REDACT_IMAGE_PIXELS", 2)
             no_image = getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0)
             no_graphics = getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0)
             for no in sorted(targets):
                 page = doc[no - 1]
-                pt = PageTargets()
+                pt = PageTargets(maker if method == "dummy" else None)
                 n = redact_text_layer(fitz, page, targets[no]["text"], pt)
                 n += redact_ocr_lines(fitz, page, targets[no]["ocr"], pt) if targets[no]["ocr"] else 0
                 before = detectors.normalize(page.get_text("text") or "")
@@ -430,6 +461,7 @@ def rewrite_pdf_file(src: str, dst: str, method: str, sel: Selection, maker, pas
                             f"{no} ページの黒塗りで、文字が消えませんでした（文字の層の作りが特殊な PDF の可能性）。"
                             "元のファイルは変えていません"
                         )
+                write_labels(fitz, page, pt.labels)
                 values.update(pt.values)
                 stats["pages"] += 1
                 stats["regions"] += n

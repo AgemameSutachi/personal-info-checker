@@ -15,6 +15,7 @@
 <main class="layout">
   <aside class="sidebar">
     <button id="btn-new" class="primary wide">＋ 新しい検査</button>
+    <button id="btn-dummy" class="wide side-sub">ダミー化した写しを作る</button>
     <h2 class="side-title">これまでの検査</h2>
     <ul id="job-list" class="job-list"><li class="muted empty">まだありません</li></ul>
   </aside>
@@ -122,6 +123,62 @@
           <span id="new-msg" class="msg" role="status" aria-live="polite"></span>
         </div>
       </form>
+    </div>
+
+    <!-- ダミー化した写し -->
+    <div id="view-dummy" class="view hidden">
+      <h2>ダミー化した写しを作る</h2>
+      <p class="lead">AI などへ渡す前に、ファイルの中の個人情報だけを「人名A」「電話番号B」のようなダミーに置き換えた写しを作ります。
+        写しは元と同じ形式で、元のファイルと同じフォルダに「元の名前（ダミー化）」の名前で置きます。<strong>元のファイルは変えません。</strong></p>
+      <form id="form-dummy" autocomplete="off">
+        <label class="field" for="dm-files"><span>ダミー化するファイル <small>（1行に1つ・フォルダは指定できません）</small></span>
+          <textarea id="dm-files" rows="3" spellcheck="false" placeholder="例: C:\Users\taro\Documents\顧客一覧.xlsx" aria-describedby="dm-files-help"></textarea>
+        </label>
+        <p id="dm-files-help" class="help">エクスプローラーでファイルを右クリックして「パスのコピー」を選ぶと、ここに貼り付けられます（Windows 10 では Shift キーを押しながら右クリック）。
+          対応する形式: <span id="dm-supported"></span></p>
+        <div class="row">
+          <button type="button" id="btn-dm-pick" class="hidden">ファイルを選ぶ…</button>
+        </div>
+
+        <fieldset class="dm-set">
+          <legend>置き換える個人情報</legend>
+          <label class="check"><input type="radio" name="dm-scope" value="all" checked aria-controls="dm-types"> 見つけたものを全部</label>
+          <label class="check"><input type="radio" name="dm-scope" value="pick" aria-controls="dm-types"> 種類を選ぶ <small>（例: 氏名と電話番号だけ）</small></label>
+          <div id="dm-types" class="dm-types hidden" role="group" aria-label="置き換える種類"></div>
+        </fieldset>
+
+        <fieldset class="dm-set">
+          <legend>ダミーの作り方</legend>
+          <div id="dm-modes"></div>
+        </fieldset>
+
+        <label class="check"><input type="checkbox" id="dm-save-map" aria-describedby="dm-map-help"> 元の値とダミーの対応表（CSV）を手元に残す</label>
+        <p id="dm-map-help" class="help">既定では残しません。残すと、最初の元のファイルと同じフォルダに「ダミー化の対応表_日時.csv」を置きます（写しを置くフォルダを別にしたときも、そちらには置きません）。
+          対応表には元の値が入るので、<strong>AI などへ渡さないでください</strong>。「人名A」の形のときだけ選べます。</p>
+
+        <details class="advanced">
+          <summary>詳しい設定</summary>
+          <fieldset class="dm-set">
+            <legend>置き換える確度</legend>
+            <label class="inline-check"><input type="checkbox" name="dm-rank" value="3" checked> 高</label>
+            <label class="inline-check"><input type="checkbox" name="dm-rank" value="2" checked> 中</label>
+            <label class="inline-check"><input type="checkbox" name="dm-rank" value="1" checked> 低</label>
+            <p class="help">低は個人情報でない語も混じりますが、漏らさないために既定では全部置き換えます。</p>
+          </fieldset>
+          <label class="field" for="dm-out"><span>写しを置くフォルダ <small>（空なら元のファイルと同じフォルダ）</small></span>
+            <input type="text" id="dm-out" spellcheck="false" placeholder="例: D:\AIに渡す">
+          </label>
+          <label class="check"><input type="checkbox" id="dm-ocr"> スキャンした PDF の文字を OCR で読む <small>（遅い）</small></label>
+          <label class="field" for="dm-passwords"><span>暗号化されたファイルのパスワード <small>（分かっていれば・1行に1つ。保存しません）</small></span>
+            <textarea id="dm-passwords" rows="2" class="secret" spellcheck="false"></textarea>
+          </label>
+        </details>
+        <div class="row">
+          <button type="submit" id="btn-dm-run" class="primary">写しを作る</button>
+          <span id="dm-msg" class="msg" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+      <div id="dm-result" class="dm-result hidden" aria-live="polite"></div>
     </div>
 
     <!-- 検査の詳細 -->

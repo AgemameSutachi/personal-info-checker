@@ -23,6 +23,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
 from . import detectors
+from .userrules import CUSTOM_TYPE, normalize_allow
 
 # 書き換える csv・txt を丸ごとメモリへ読む上限（これより大きいものは書き換えない）
 TEXT_REWRITE_LIMIT = 256 * 1024**2
@@ -32,7 +33,8 @@ HUGE_TEXT_BYTES = 64 * 1024**2
 RE_EXOTIC_BREAK = re.compile("[\x0b\x0c\x1c\x1d\x1e\x85  ]")
 FIXED_DUMMY = "＊＊＊"
 DUMMY_MODES = {
-    "same": "同じ値は同じダミー（突き合わせが壊れない）",
+    "same": "「氏名_3f9a1c2b」の形（同じ値は同じダミー。表の突き合わせが壊れない）",
+    "label": "「人名A」「電話番号B」の形（同じ値は同じ記号。文の意味が読める）",
     "shape": "形を保つ（数字は 0、文字は 〇 に。区切りの記号は残す）",
     "fixed": "固定の「＊＊＊」",
 }
@@ -109,17 +111,53 @@ def select_positions(positions: dict, types=None, ranks=None, sheets=None) -> Se
 
 
 class DummyMaker:
-    """ダミーの値を作る。"same" は鍵つきの HMAC で、同じ値には同じダミーを返す（鍵は保存しない）。"""
+    """ダミーの値を作る。"same" は鍵つきの HMAC で、同じ値には同じダミーを返す（鍵は保存しない）。
 
-    def __init__(self, mode: str, key: bytes | None = None):
+    "label" は「人名A」「人名B」のように種類ごとに記号を順に振る（同じ値は同じ記号）。振った記号と元の値の対応は
+    labels・originals にメモリでだけ持つ（複数のファイルで記号をそろえるときは、前の DummyMaker の labels を渡す）。
+    """
+
+    def __init__(self, mode: str, key: bytes | None = None, labels: dict | None = None):
         if mode not in DUMMY_MODES:
             raise RemedyError("ダミーの作り方が正しくありません")
         self.mode = mode
         self.key = key or os.urandom(32)
         # この回で作ったダミーの文字列（検査し直しで「ダミーそのもの」を数えないために呼び出し側が使う。値ではない）
         self.produced: set[str] = set()
+        # "label" の対応: (種類, 値の同一性の形) → 記号。originals は 記号 → 最初に見た元の値（対応表を出すときだけ使う）
+        self.labels: dict[tuple[str, str], str] = dict(labels or {})
+        self.originals: dict[str, tuple[str, str]] = {}
+        self._label_counts: dict[str, int] = {}
+        for (t, _k), lab in self.labels.items():
+            self._label_counts[t] = self._label_counts.get(t, 0) + 1
+            self.produced.add(lab)
+        # 置き換えた値（同一性の形 → (種類, 敬称を外した値)）。ダミー化した写しで、同じ値のほかの出現を探し直すのに使う。
+        # 探し直しで当たった値は「利用者の規則」の種類で来るので、ここから元の種類を引いて同じダミーにする
+        self.known: dict[str, tuple[str, str]] = {}
+        # xlsx で、数式のセルの計算結果（元の値が入っていることがある）を消して、開いたときに計算し直させるか。
+        # ダミー化した写しだけで使う（元を置き換える対処は、数式のセルに触らない）
+        self.clear_formula_cache = False
+
+    def remember(self, pii_type: str, value: str) -> None:
+        """置き換えた値を覚える（前のファイルで置き換えた値を渡すときにも使う）。"""
+        bare = HONORIFIC_TAIL.sub("", value) if pii_type == "name" else value
+        if pii_type == "name":
+            # 「佐藤花子 電話」のように、検出の値が空白の後ろの項目名まで含むときは、項目名を外した形で覚える
+            # （外さないと、ほかの所の「佐藤花子」を探せない）
+            words = bare.split()
+            while len(words) > 1 and detectors.header_category(words[-1]):
+                words.pop()
+            bare = " ".join(words) if words else bare
+        if bare.strip():
+            self.known.setdefault(known_key(bare), (pii_type, bare.strip()))
 
     def make(self, pii_type: str, value: str) -> str:
+        if pii_type == CUSTOM_TYPE and self.known:
+            hit = self.known.get(known_key(value))
+            if hit:
+                pii_type = hit[0]
+        elif pii_type != CUSTOM_TYPE:
+            self.remember(pii_type, value)
         out = self._make(pii_type, value)
         self.produced.add(out)
         if self.mode == "same":
@@ -134,8 +172,44 @@ class DummyMaker:
             return shape_of(value)
         from .engine import distinct_key
 
+        if self.mode == "label":
+            key = (pii_type, distinct_key(pii_type, value))
+            lab = self.labels.get(key)
+            if lab is None:
+                n = self._label_counts.get(pii_type, 0)
+                self._label_counts[pii_type] = n + 1
+                lab = LABEL_NAMES.get(pii_type, detectors.PII_TYPES.get(pii_type, pii_type)) + label_suffix(n)
+                self.labels[key] = lab
+            tail = HONORIFIC_TAIL.search(value) if pii_type == "name" else None
+            self.originals.setdefault(lab, (pii_type, value[: tail.start()] if tail else value))
+            self.produced.add(lab)  # 敬称つきで返しても、記号だけの形も数え直しで数えない
+            # 「山田太郎 様」は「人名A 様」にする（敬称は個人情報ではなく、文の意味を保つ）
+            return lab + tail.group(0) if tail else lab
         digest = hmac.new(self.key, f"{pii_type}\0{distinct_key(pii_type, value)}".encode("utf-8"), hashlib.sha256)
         return f"{detectors.PII_TYPES.get(pii_type, pii_type)}_{break_digit_runs(digest.hexdigest()[:8])}"
+
+
+# "label" の記号の頭に使う名前（無い種類は種類の表示名）。氏名は「人名」にする: 「氏名A」で始まるセルは
+# 列見出し（「氏名」を含む語）とみなされ、その下のセルまで氏名として拾い直されるため
+LABEL_NAMES = {"name": "人名"}
+# 氏名の値の末尾の敬称（前の空白ごと）。「人名A 様」のように残す
+HONORIFIC_TAIL = re.compile(r"\s*(?:様方|様|殿|さん|君|くん|ちゃん)$")
+
+
+def known_key(value: str) -> str:
+    """置き換えた値を引くときの形（許可リストと同じ寄せ方・末尾の敬称を外す）。"""
+    key = normalize_allow(value)
+    return HONORIFIC_TAIL.sub("", key) or key
+
+
+def label_suffix(n: int) -> str:
+    """0 始まりの通し番号を、表計算の列名と同じ記号にする（0→A・25→Z・26→AA）。数字を使わないので番号として拾われない。"""
+    out = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        out = chr(ord("A") + r) + out
+    return out
 
 
 # ダミーの中で続けてよい数字の数。これより長いと、16 進の文字列の一部がたまたまマイナンバー（12 桁）・電話番号（10 桁〜）・
@@ -769,6 +843,41 @@ def _sheet_parts(z: zipfile.ZipFile) -> dict[str, str]:
     return out
 
 
+RE_CACHED_VALUE = re.compile(r"<v\b[^>]*>.*?</v>|<v\b[^>]*/>", re.S)  # 数式のセルの計算結果
+# workbook.xml で calcPr より後ろに来る要素（calcPr を新しく置くときは、これらの手前に入れる。順序は OOXML の決まり）
+_AFTER_CALCPR = (
+    "oleSize",
+    "customWorkbookViews",
+    "pivotCaches",
+    "smartTagPr",
+    "smartTagTypes",
+    "webPublishing",
+    "fileRecoveryPr",
+    "webPublishObjects",
+    "extLst",
+)
+
+
+def full_calc_on_load(xml: str) -> str:
+    """workbook.xml に「開いたときに全部計算し直す」（calcPr の fullCalcOnLoad="1"）を付ける。"""
+    m = re.search(r"<((?:\w+:)?)calcPr\b([^>]*?)(/?)>", xml)
+    if m:
+        attrs = re.sub(r'\s+fullCalcOnLoad="[^"]*"', "", m.group(2))
+        return xml[: m.start()] + f'<{m.group(1)}calcPr{attrs} fullCalcOnLoad="1"{m.group(3)}>' + xml[m.end() :]
+    root = re.search(r"<((?:\w+:)?)workbook\b", xml)
+    prefix = root.group(1) if root else ""
+    tag = f'<{prefix}calcPr fullCalcOnLoad="1"/>'
+    # 探すのは sheets（とその後ろの definedNames）より後ろの最上位の要素だけ（workbookView の中の extLst などに入れない）
+    sheets_end = xml.find(f"</{prefix}sheets>")
+    start = sheets_end if sheets_end >= 0 else 0
+    for name in _AFTER_CALCPR:
+        at = xml.find(f"<{prefix}{name}", start)
+        if at >= 0:
+            return xml[:at] + tag + xml[at:]
+    end = xml.rfind(f"</{prefix}workbook>")
+    return xml[:end] + tag + xml[end:] if end >= 0 else xml
+
+
 def rewrite_xlsx_dummy(src: str, dst: str, sel: Selection, maker: DummyMaker) -> dict:
     """該当セルの検出した値だけをダミーに置き換える（zip の中の XML のうち、対象のセルだけを書き換える）。
 
@@ -829,6 +938,11 @@ def rewrite_xlsx_dummy(src: str, dst: str, sel: Selection, maker: DummyMaker) ->
                     return m.group(0)
                 inner = m.group(3) or ""
                 if "<f" in inner:
+                    if maker.clear_formula_cache and re.search(r"<v\b", inner):
+                        # 式は残し、計算結果だけを消す（開いたときに、ダミーにしたセルから計算し直される）
+                        stats["cleared_formula"] = stats.get("cleared_formula", 0) + 1
+                        stats["detections"] += len(cells[key])
+                        return f"<c{m.group(1)}>{RE_CACHED_VALUE.sub('', inner)}</c>"
                     stats["skipped_formula"] += 1
                     return m.group(0)
                 text = texts.get((sheet, key[0], key[1]))
@@ -875,10 +989,12 @@ def rewrite_xlsx_dummy(src: str, dst: str, sel: Selection, maker: DummyMaker) ->
 
                 new_sst = re.sub(r"<si\b[^>]*?(?:/>|>.*?</si>)", blank, sst_xml, flags=re.S)
                 replaced[sst_name] = new_sst.encode("utf-8")
-        if stats["cells"] == 0:
+        if stats["cells"] == 0 and not stats.get("cleared_formula"):
             raise RemedyError(
                 "書き換えるセルが見つかりませんでした（数式のセルは書き換えません）。元のファイルは変えていません"
             )
+        if stats.get("cleared_formula") and "xl/workbook.xml" in zin.namelist():
+            replaced["xl/workbook.xml"] = full_calc_on_load(zin.read("xl/workbook.xml").decode("utf-8")).encode("utf-8")
         with zipfile.ZipFile(long_path(dst), "w") as zout:
             for info in zin.infolist():
                 data = replaced.get(info.filename)

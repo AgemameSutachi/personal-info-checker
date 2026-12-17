@@ -1219,6 +1219,62 @@ def test_name_honorific_after_multi_space_not_found(text):
     assert "name" not in types_of(text)
 
 
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    "text, value, rule",
+    [
+        ("氏名: 金子みすゞ", "金子みすゞ", "氏名の見出し語＋名前"),  # 以前は「金子みす」で切れた
+        ("宛先: 金子みすゞ", "金子みすゞ", "氏名の見出し語＋名前"),
+        ("氏名: 佐藤こゝろ\n", "佐藤こゝろ", "氏名の見出し語＋名前"),
+        ("名前: いすゞ", "いすゞ", "氏名の見出し語＋名前"),
+        ("氏名: サトウ ミスヾ", "サトウ ミスヾ", "氏名の見出し語＋名前"),
+        ("さとう みすゞ様", "さとう みすゞ様", "ひらがなのよくある姓（＋名）＋様・殿"),  # 以前は0件
+        ("さとう こゝろ殿", "さとう こゝろ殿", "ひらがなのよくある姓（＋名）＋様・殿"),
+    ],
+)
+def test_name_with_kana_iteration_mark(monkeypatch, text, value, rule, use_rust):
+    """仮名の踊り字（ゝ・ゞ・ヽ・ヾ）を含む名を、踊り字の無い名と同じ規則で拾う（値は元の踊り字のまま）。"""
+    from pii_checker import detectors
+
+    if not use_rust:
+        monkeypatch.setattr(detectors, "_RUST", None)
+    elif detectors._RUST is None:
+        pytest.skip("Rust 拡張が無い")
+    detectors._short_cache.clear()
+    t = normalize(text)
+    hits = [h for h in detect(t) if h.pii_type == "name"]
+    assert [(h.value, h.confidence.name, h.rule) for h in hits] == [(value, "MEDIUM", rule)]
+    assert t[hits[0].start : hits[0].end] == value
+    detectors._short_cache.clear()
+
+
+@pytest.mark.parametrize("text", ["ゞ様", "氏名: 々ゝ", "こゝろ", "みすゞ様", "心のこゝろ様"])
+def test_name_with_kana_iteration_mark_not_found(text):
+    assert "name" not in types_of(text)
+
+
+@pytest.mark.parametrize(
+    "text, folded",
+    [
+        ("みすゞ", "みすず"),
+        ("こゝろ", "こころ"),
+        ("ずゝ", "ずす"),  # ゝは前の字の清音
+        ("あゞ", "ああ"),  # 濁らない字はその字のまま
+        ("ミスヾ", "ミスズ"),
+        ("ゝ山", "ゝ山"),  # 文の頭
+        ("山ゝ", "山ゝ"),  # 漢字の後
+        ("カゝ", "カゝ"),  # ひらがなの踊り字がカタカナの後
+        ("こゝゝ", "こここ"),  # 続く踊り字は寄せた字を繰り返す
+    ],
+)
+def test_fold_kana_iteration(text, folded):
+    from pii_checker.detectors import fold_variants
+
+    out = fold_variants(text)
+    assert out == folded
+    assert len(out) == len(text)
+
+
 @pytest.mark.parametrize(
     "text",
     [

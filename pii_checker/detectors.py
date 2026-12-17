@@ -1284,11 +1284,41 @@ def _fold_one(m: re.Match) -> str:
     return VARIANT_FOLD.get(m.group(), _KANJI_STANDIN)
 
 
+# 仮名の踊り字（ゝ・ゞ・ヽ・ヾ）。名前の字の範囲（ぁ-ん・ァ-ヶ）に無く、「氏名: 金子みすゞ」が「金子みす」で切れ、
+# 「さとう みすゞ様」が0件だった。Rust 版の式は変えず、前の字を繰り返した字（ゞ・ヾは濁った字）に寄せて探し、値は元の字で返す
+_RE_KANA_ITERATION = re.compile("[ゝゞヽヾ]")
+_KANA_ITERATION_SCRIPT = {"ゝ": ("ぁ", "ゖ"), "ゞ": ("ぁ", "ゖ"), "ヽ": ("ァ", "ヶ"), "ヾ": ("ァ", "ヶ")}
+
+
+def _fold_kana_iteration(text: str) -> str:
+    """踊り字を前の字の繰り返しに寄せる（「みすゞ」→「みすず」・「こゝろ」→「こころ」）。長さと位置は変えない。
+
+    前の字が同じ仮名（ひらがなの踊り字ならひらがな）でないもの（文の頭・漢字の後・カタカナの後のゝ）はそのまま。
+    ゝ・ヽは前の字の清音（「ずゝ」→「ずす」）、ゞ・ヾは濁音（濁らない字ならその字のまま）にする。
+    """
+    chars = list(text)
+    for m in _RE_KANA_ITERATION.finditer(text):
+        i = m.start()
+        lo, hi = _KANA_ITERATION_SCRIPT[chars[i]]
+        if i == 0 or not lo <= chars[i - 1] <= hi:
+            continue
+        base = unicodedata.normalize("NFD", chars[i - 1])[0]  # 濁点・半濁点を外した字
+        if chars[i] in "ゞヾ":
+            voiced = unicodedata.normalize("NFC", base + "゙")
+            base = voiced if len(voiced) == 1 else base
+        chars[i] = base
+    return "".join(chars)
+
+
 def fold_variants(text: str) -> str:
-    """異体字・一-龥 の外の漢字を、検出の規則が扱える字へ1文字ずつ寄せる（長さと位置は変えない）。"""
-    if text.isascii() or not _RE_VARIANT.search(text):  # 日本語の本文で検出の約3%
+    """異体字・一-龥 の外の漢字・仮名の踊り字を、検出の規則が扱える字へ1文字ずつ寄せる（長さと位置は変えない）。"""
+    if text.isascii():
         return text
-    return _RE_VARIANT.sub(_fold_one, text)
+    if _RE_VARIANT.search(text):  # 日本語の本文で検出の約3%
+        text = _RE_VARIANT.sub(_fold_one, text)
+    if _RE_KANA_ITERATION.search(text):
+        text = _fold_kana_iteration(text)
+    return text
 
 
 # 異体字セレクタ（字形を選ぶ印。「葛」の後ろの U+E0100 など・IVS と標準の FE00〜FE0F）。字の後ろに付く見えない文字で、
